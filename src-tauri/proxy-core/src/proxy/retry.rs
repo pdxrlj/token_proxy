@@ -2,12 +2,7 @@ use axum::http::{HeaderMap, StatusCode};
 use serde::Serialize;
 use thiserror::Error;
 
-// ─────────────────────────── 重试内部固定参数（不暴露配置） ───────────────────────────
-
-/// 指数退避基数（毫秒）：delay(attempt) = min(BASE × 2^(attempt-1), MAX)
-pub const RETRY_BACKOFF_BASE_MS: u64 = 500;
-/// 退避上限（毫秒）：500ms → 1s → 2s → 4s → 8s 封顶
-pub const RETRY_BACKOFF_MAX_MS: u64 = 8000;
+// ─────────────────────────── 代理错误 ───────────────────────────
 
 /// 代理层统一错误
 #[derive(Debug, Error)]
@@ -19,7 +14,7 @@ pub enum ProxyError {
         /// 上游响应头（用于把 `x-request-id`、`retry-after` 等回传给客户端）
         headers: HeaderMap,
     },
-    #[error("circuit breaker open for provider '{0}'")]
+    #[error("upstream temporarily unavailable: {0}")]
     CircuitOpen(String),
     #[error("upstream network error: {0}")]
     Network(String),
@@ -44,7 +39,7 @@ pub enum ProxyError {
 pub enum ErrorKind {
     /// 上游返回了非 2xx 响应
     Upstream,
-    /// 熔断器打开，请求被直接拒绝
+    /// 上游冷却中/全部不可用，请求暂时无法转发
     CircuitOpen,
     /// 网络层错误（连接失败、DNS、重置等）
     Network,
@@ -92,34 +87,13 @@ pub struct ErrorDetail {
     pub total_candidates: Option<usize>,
     /// 重试次数
     pub retries: Option<u32>,
-    /// 熔断相关：连续失败次数
+    /// 熔断相关：连续失败次数（简化版故障转移不再统计，保留字段兼容前端）
     pub consecutive_failures: Option<u32>,
-    /// 熔断相关：还需冷却的秒数（0 表示可立即重试）
+    /// 还需冷却的秒数（0 表示可立即重试）
     pub cooldown_remaining_secs: Option<u64>,
 }
 
 impl ProxyError {
-    /// 上游 503：由熔断器接管（单次立即跳闸 + 换渠道），不走同渠道退避重试。
-    ///
-    /// 与 `retry_statuses` 无关——列表里有没有 503 都不影响该判定，
-    /// 错误处理流程中 503 分支优先于任何重试判断。
-    pub fn is_503(&self) -> bool {
-        matches!(self, ProxyError::Upstream { status: 503, .. })
-    }
-
-    /// 该错误是否值得**同渠道退避重试**（只对"重试可能成功"的失败重试）。
-    ///
-    /// - 上游状态码：在 `retry_statuses` 列表中（503 在错误处理流程中被熔断分支
-    ///   先行接管，无论列表是否包含 503 都不会走到同渠道重试）
-    /// - 网络错误/超时：始终重试（内部固定语义，不可配置）
-    pub fn retriable(&self, cfg: &crate::proxy::config::RetryConfig) -> bool {
-        match self {
-            ProxyError::Upstream { status, .. } => cfg.retry_statuses.contains(status),
-            ProxyError::Network(_) | ProxyError::Timeout(_) => true,
-            _ => false,
-        }
-    }
-
     /// 映射为对客户端返回的 HTTP 状态
     pub fn http_status(&self) -> StatusCode {
         match self {
@@ -156,7 +130,7 @@ impl ProxyError {
     pub fn summary(&self) -> String {
         match self {
             ProxyError::Upstream { status, .. } => format!("上游返回错误（HTTP {status}）"),
-            ProxyError::CircuitOpen(p) => format!("渠道「{p}」已熔断，请求被直接拒绝"),
+            ProxyError::CircuitOpen(p) => format!("渠道「{p}」暂不可用（全部上游冷却中）"),
             ProxyError::Network(_) => "无法连接到上游服务".to_string(),
             ProxyError::Timeout(_) => "请求超时".to_string(),
             ProxyError::RouteNotFound(m) => format!("找不到模型「{m}」的可用路由"),
@@ -183,10 +157,8 @@ impl ProxyError {
                 _ => "请求被上游拒绝：请检查请求参数是否符合该上游的要求。".into(),
             },
             ProxyError::CircuitOpen(_) => {
-                "该渠道已被熔断隔离（默认 1 小时），期间新请求会自动切换到其它可用渠道；\
-                 冷却结束后自动探活，连续成功后逐步恢复全部流量。\
-                 若所有渠道均熔断，代理会按 Panic 模式限速放行试探请求，不会无限拒绝。\
-                 可在「渠道」页手动重置熔断器。"
+                "所有上游都在冷却中或暂不可用：代理会在总时限内按低频节奏自动重试，\
+                 无需手动干预；若持续出现请检查上游服务状态或调大冷却时长/总时限。"
                     .into()
             }
             ProxyError::Network(_) => {
@@ -338,68 +310,9 @@ fn format_upstream_body(body: &serde_json::Value) -> String {
     }
 }
 
-/// 指数退避（毫秒）。attempt 从 1 开始。
-///
-/// `delay = min(RETRY_BACKOFF_BASE_MS × 2^(attempt-1), RETRY_BACKOFF_MAX_MS)`
-/// → 500ms → 1s → 2s → 4s → 8s 封顶。
-/// 基数与上限为内部固定参数，不对外暴露配置；重试本身低频，无抖动。
-pub fn backoff_delay(attempt: u32) -> std::time::Duration {
-    let exp = RETRY_BACKOFF_BASE_MS.saturating_mul(1u64 << attempt.saturating_sub(1).min(4));
-    std::time::Duration::from_millis(exp.min(RETRY_BACKOFF_MAX_MS))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy::config::RetryConfig;
-
-    #[test]
-    fn retry_semantics() {
-        let cfg = RetryConfig::default();
-        assert!(ProxyError::Upstream {
-            status: 429,
-            body: serde_json::json!({}),
-            headers: HeaderMap::new(),
-        }
-        .retriable(&cfg));
-        // 503 不在默认列表中 → retriable() 为 false。
-        // 语义澄清：503 由错误处理流程的熔断分支（is_503）先行接管，
-        // 无论列表是否包含 503，都轮不到 retriable() 判定同渠道重试。
-        assert!(!ProxyError::Upstream {
-            status: 503,
-            body: serde_json::json!({}),
-            headers: HeaderMap::new(),
-        }
-        .retriable(&cfg));
-        assert!(!ProxyError::Upstream {
-            status: 400,
-            body: serde_json::json!({}),
-            headers: HeaderMap::new(),
-        }
-        .retriable(&cfg));
-        assert!(ProxyError::Network("boom".into()).retriable(&cfg));
-        assert!(!ProxyError::RouteNotFound("x".into()).retriable(&cfg));
-        assert!(!ProxyError::Unauthorized.retriable(&cfg));
-    }
-
-    #[test]
-    fn is_503_standalone_detection() {
-        // 503 判定独立于 retry_statuses：只看状态码本身
-        assert!(ProxyError::Upstream {
-            status: 503,
-            body: serde_json::json!({}),
-            headers: HeaderMap::new(),
-        }
-        .is_503());
-        assert!(!ProxyError::Upstream {
-            status: 500,
-            body: serde_json::json!({}),
-            headers: HeaderMap::new(),
-        }
-        .is_503());
-        assert!(!ProxyError::Network("conn refused".into()).is_503());
-        assert!(!ProxyError::Timeout("slow".into()).is_503());
-    }
 
     #[test]
     fn error_detail_carries_context() {
@@ -466,16 +379,5 @@ mod tests {
         // 无已知字段 → 退化成 JSON
         let raw = format_upstream_body(&serde_json::json!({"weird": 1}));
         assert!(raw.contains("weird"), "raw={raw}");
-    }
-
-    #[test]
-    fn backoff_sequence_capped() {
-        // 固定指数退避：500ms → 1s → 2s → 4s → 8s 封顶，无抖动
-        assert_eq!(backoff_delay(1).as_millis(), 500);
-        assert_eq!(backoff_delay(2).as_millis(), 1000);
-        assert_eq!(backoff_delay(3).as_millis(), 2000);
-        assert_eq!(backoff_delay(4).as_millis(), 4000);
-        assert_eq!(backoff_delay(5).as_millis(), 8000);
-        assert_eq!(backoff_delay(9).as_millis(), 8000, "8s 封顶");
     }
 }

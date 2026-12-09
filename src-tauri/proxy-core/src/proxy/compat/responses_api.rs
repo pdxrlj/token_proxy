@@ -802,11 +802,9 @@ fn stream_responses(
                     buf.extend_from_slice(&bytes);
                 }
                 Some(Err(e)) => {
-                    // 断流计入熔断失败：与 forward_sse 语义一致
-                    if let Some(b) = state.breakers.get(&inflight_key) {
-                        let cb_cfg = state.config.read().retry.circuit_breaker.clone();
-                        b.on_failure(&cb_cfg);
-                    }
+                    // 断流视为上游故障：冷却该路由（与 forward_sse 语义一致）
+                    let cooldown = state.config.read().retry.cooldown_secs;
+                    crate::proxy::lb::mark_cooldown(&state, &inflight_key, cooldown);
                     let _ = tx
                         .send((
                             "response.failed",

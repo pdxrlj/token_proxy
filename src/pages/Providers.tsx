@@ -51,6 +51,8 @@ export function Providers({ data }: { data: AppData }) {
   const [editing, setEditing] = useState<ProviderConfig | null>(null);
   const [isNew, setIsNew] = useState(false);
   const [selectedModels, setSelectedModels] = useState<string[]>([]);
+  /** 打开编辑时的原始模型列表：保存时用于识别"原有但上游已不再提供"的模型 */
+  const [originalModels, setOriginalModels] = useState<string[]>([]);
   const [headersText, setHeadersText] = useState("");
   const [showKey, setShowKey] = useState<Record<string, boolean>>({});
   const [fetchedModels, setFetchedModels] = useState<UpstreamModel[] | null>(null);
@@ -62,6 +64,7 @@ export function Providers({ data }: { data: AppData }) {
   const openNew = () => {
     setEditing(emptyProvider());
     setSelectedModels([]);
+    setOriginalModels([]);
     setHeadersText("");
     resetFetchState();
     setIsNew(true);
@@ -70,6 +73,7 @@ export function Providers({ data }: { data: AppData }) {
   const openEdit = (p: ProviderConfig) => {
     setEditing({ ...p });
     setSelectedModels([...p.models]);
+    setOriginalModels([...p.models]);
     setHeadersText(
       p.headers && Object.keys(p.headers).length > 0
         ? JSON.stringify(p.headers, null, 2)
@@ -117,6 +121,20 @@ export function Providers({ data }: { data: AppData }) {
       (!searchText.trim() ||
         m.id.toLowerCase().includes(searchText.trim().toLowerCase())),
   );
+
+  /** 本次拉取到的模型 id 集合（仅在拉取后可用） */
+  const fetchedIds = new Set((fetchedModels ?? []).map((m) => m.id));
+
+  /** 已选但上游本次未返回的模型：通常是已下线/改名的旧模型，可一键移除 */
+  const staleSelected = fetchedModels
+    ? selectedModels.filter((id) => !fetchedIds.has(id))
+    : [];
+
+  /** 移除上游已不再提供的已选模型 */
+  const removeStaleModels = () => {
+    setSelectedModels((cur) => cur.filter((id) => fetchedIds.has(id)));
+    toast(`已移除 ${staleSelected.length} 个上游不再提供的模型`);
+  };
 
   /** 全选当前可见的候选模型 */
   const selectVisible = () => {
@@ -168,7 +186,14 @@ export function Providers({ data }: { data: AppData }) {
       if (models.length === 0) {
         toast("上游返回了空的模型列表", "err");
       } else {
-        toast(`已获取 ${models.length} 个模型，点击标签按需添加`);
+        const stale = selectedModels.filter(
+          (id) => !models.some((m) => m.id === id),
+        ).length;
+        toast(
+          stale > 0
+            ? `上游共 ${models.length} 个模型，其中 ${stale} 个已选模型上游已不再提供，可一键移除`
+            : `已获取 ${models.length} 个模型，点击标签按需添加`,
+        );
       }
     } catch (e) {
       toast(String(e), "err");
@@ -179,7 +204,19 @@ export function Providers({ data }: { data: AppData }) {
 
   const saveProvider = async () => {
     if (!editing) return;
-    const models = selectedModels.map((s) => s.trim()).filter(Boolean);
+    let models = selectedModels.map((s) => s.trim()).filter(Boolean);
+
+    // 本次已拉取过上游模型列表时，保存会自动去掉「原有但上游已不再提供」的模型；
+    // 本次从候选点选或手动新增的模型保留（可能是不在 /models 里的隐藏模型）。
+    let autoRemoved = 0;
+    if (fetchedModels) {
+      const live = new Set(fetchedModels.map((m) => m.id));
+      models = models.filter((id) => {
+        const keep = live.has(id) || !originalModels.includes(id);
+        if (!keep) autoRemoved += 1;
+        return keep;
+      });
+    }
 
     // 类别缓存：本次拉取到的优先，沿用配置里已有的；只保留仍选中的模型
     const model_categories: Record<string, string> = {};
@@ -209,7 +246,11 @@ export function Providers({ data }: { data: AppData }) {
         ...config,
         providers: config.providers.map((p) => (p.id === provider.id ? provider : p)),
       });
-      toast("已保存");
+      toast(
+        autoRemoved > 0
+          ? `已保存，并自动移除 ${autoRemoved} 个上游不再提供的模型`
+          : "已保存",
+      );
     }
     setEditing(null);
   };
@@ -267,12 +308,7 @@ export function Providers({ data }: { data: AppData }) {
                     {!p.enabled && <span className="chip">已停用</span>}
                     {b?.state === "open" && (
                       <span className="chip" style={{ color: "var(--rose)", borderColor: "rgba(251,113,133,.4)" }}>
-                        熔断中
-                      </span>
-                    )}
-                    {b?.state === "half_open" && (
-                      <span className="chip" style={{ color: "var(--amber)", borderColor: "rgba(245,158,11,.4)" }}>
-                        试探中
+                        冷却中
                       </span>
                     )}
                   </div>
@@ -317,8 +353,8 @@ export function Providers({ data }: { data: AppData }) {
                     <Button size="sm" onClick={() => openEdit(p)}>
                       <Pencil size={13} /> 编辑
                     </Button>
-                    {b?.state !== "closed" && (
-                      <Button size="sm" onClick={() => resetBreaker(p.id)} title="重置熔断状态">
+                    {b?.state === "open" && (
+                      <Button size="sm" onClick={() => resetBreaker(p.id)} title="清除该渠道的冷却状态">
                         <RefreshCw size={13} />
                       </Button>
                     )}
@@ -414,7 +450,7 @@ export function Providers({ data }: { data: AppData }) {
           </Field>
           <Field
             label="可用模型"
-            help="点击「获取模型列表」从上游拉取，再点击下方候选标签按需添加；也可手动输入模型名后回车"
+            help="点击「获取模型列表」从上游拉取，再点击下方候选标签按需添加；也可手动输入模型名后回车。拉取后会标出上游已不再提供的模型，可一键移除"
           >
             <div className="model-fetch-bar">
               <Button size="sm" onClick={fetchModels} disabled={fetching}>
@@ -426,14 +462,46 @@ export function Providers({ data }: { data: AppData }) {
                   已选 {selectedModels.length} 个模型
                 </span>
               )}
+              {staleSelected.length > 0 && (
+                <>
+                  <span
+                    className="model-fetch-meta"
+                    style={{ color: "var(--rose)" }}
+                    title={staleSelected.join("、")}
+                  >
+                    上游已不再提供 {staleSelected.length} 个
+                  </span>
+                  <button className="link-btn" onClick={removeStaleModels}>
+                    移除失效模型
+                  </button>
+                </>
+              )}
             </div>
             {/* 已选区：要保存的模型标签 */}
             <div className="model-tags">
               {selectedModels.map((id) => {
                 const cat = CATEGORY_META[categoryOf(id)];
+                const stale = staleSelected.includes(id);
                 return (
-                  <span key={id} className={`model-tag${cat ? "" : " no-cat"}`}>
-                    <span className="model-tag-id">{id}</span>
+                  <span
+                    key={id}
+                    className={`model-tag${cat ? "" : " no-cat"}${stale ? " stale" : ""}`}
+                    title={stale ? "上游已不再提供该模型，建议移除" : undefined}
+                    style={
+                      stale
+                        ? {
+                            borderColor: "rgba(251,113,133,.45)",
+                            opacity: 0.75,
+                          }
+                        : undefined
+                    }
+                  >
+                    <span
+                      className="model-tag-id"
+                      style={stale ? { textDecoration: "line-through" } : undefined}
+                    >
+                      {id}
+                    </span>
                     {cat && (
                       <span className={`modality-chip ${cat.cls}`}>{cat.label}</span>
                     )}

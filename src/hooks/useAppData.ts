@@ -44,8 +44,11 @@ export function useAppData(): AppData {
   const [error, setError] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
   const streamCount = useRef(0);
+  /** 保存版本号：用于丢弃"保存过程中启动的轮询"返回的过期配置快照 */
+  const saveSeq = useRef(0);
 
   const refresh = useCallback(async () => {
+    const seq = saveSeq.current;
     try {
       const [cfg, st, ms, bs, usage] = await Promise.all([
         api.getConfig(),
@@ -54,7 +57,9 @@ export function useAppData(): AppData {
         api.getBreakerStatus(),
         api.getUserUsage(),
       ]);
-      setConfig(cfg);
+      // 拉取期间发生过保存：配置快照可能落后于本地已保存内容，丢弃这次覆盖
+      // （否则刚添加的路由会从界面"消失"，诱导用户重复添加出重复路由）
+      if (seq === saveSeq.current) setConfig(cfg);
       setStatus(st);
       setMetrics(ms);
       setBreakers(bs);
@@ -180,6 +185,8 @@ export function useAppData(): AppData {
   }, [refresh]);
 
   const save = useCallback(async (cfg: AppConfig) => {
+    // 先递增版本号，让保存期间启动/在途的轮询结果作废
+    saveSeq.current += 1;
     await api.saveConfig(cfg);
     setConfig(cfg);
     setBreakers(await api.getBreakerStatus());

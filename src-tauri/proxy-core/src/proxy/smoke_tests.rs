@@ -207,14 +207,23 @@ async fn spawn_mock_full(
     });
 }
 
-async fn spawn_proxy(port: u16, mock_port: u16, retry_override: Option<u32>) -> Arc<AppState> {
-    spawn_proxy_with_key(port, mock_port, retry_override, "").await
+/// 测试用故障转移配置：冷却 1s、总时限 15s、低频重试间隔 1s（缩短等待）
+fn test_retry() -> crate::proxy::config::RetryConfig {
+    crate::proxy::config::RetryConfig {
+        cooldown_secs: 1,
+        total_timeout_secs: 15,
+        all_failed_retry_interval_secs: 1,
+    }
+}
+
+async fn spawn_proxy(port: u16, mock_port: u16) -> Arc<AppState> {
+    spawn_proxy_with_key(port, mock_port, None, "").await
 }
 
 async fn spawn_proxy_with_key(
     port: u16,
     mock_port: u16,
-    retry_override: Option<u32>,
+    retry: Option<crate::proxy::config::RetryConfig>,
     local_api_key: &str,
 ) -> Arc<AppState> {
     let mut cfg = AppConfig::default();
@@ -238,9 +247,7 @@ async fn spawn_proxy_with_key(
         weight: 1,
         disabled: false,
     }];
-    if let Some(n) = retry_override {
-        cfg.retry.max_retries = n;
-    }
+    cfg.retry = retry.unwrap_or_else(test_retry);
     let state = Arc::new(AppState::new(cfg, std::path::PathBuf::from("smoke.json")));
     let s = state.clone();
     tokio::spawn(async move {
@@ -263,7 +270,7 @@ async fn smoke_full_chain() {
     // ---- 场景 A：models + 非流式转发 ----
     let mock_counter = Arc::new(AtomicU32::new(0));
     spawn_mock(9901, mock_counter.clone()).await;
-    let _state = spawn_proxy(8791, 9901, None).await;
+    let _state = spawn_proxy(8791, 9901).await;
     let client = reqwest::Client::new();
     let base = "http://127.0.0.1:8791";
 
@@ -319,7 +326,7 @@ async fn smoke_full_chain() {
     let mock_counter2 = Arc::new(AtomicU32::new(0));
     let recorder: BodyRecorder = Arc::new(Mutex::new(Vec::new()));
     spawn_mock_with_recorder(9902, mock_counter2.clone(), Some(recorder.clone())).await;
-    let state2 = spawn_proxy(8792, 9902, Some(3)).await;
+    let state2 = spawn_proxy(8792, 9902).await;
     let mut body = chat_body(false);
     body["x_mock_fail_n"] = json!(2);
     let resp = client
@@ -356,10 +363,10 @@ async fn smoke_full_chain() {
     assert!(received[0].get("model").is_some(), "model preserved");
     drop(received);
 
-    // ---- 场景 D：永远失败 → 重试耗尽 → 502 ----
+    // ---- 场景 D：永远失败 → 低频重试次数有界 → 透传最后一次上游错误 ----
     let mock_counter3 = Arc::new(AtomicU32::new(0));
     spawn_mock(9903, mock_counter3.clone()).await;
-    let state3 = spawn_proxy(8793, 9903, Some(2)).await;
+    let state3 = spawn_proxy(8793, 9903).await;
     let mut body = chat_body(false);
     body["x_mock_fail"] = json!(500);
     let resp = client
@@ -370,57 +377,38 @@ async fn smoke_full_chain() {
         .unwrap();
     // 上游 500 透传给客户端（保留原始状态码语义）
     assert_eq!(resp.status(), 500);
-    assert_eq!(mock_counter3.load(Ordering::SeqCst), 3, "1 + 2 retries");
+    assert_eq!(
+        mock_counter3.load(Ordering::SeqCst),
+        4,
+        "1 次尝试 + 最多 3 次低频重试"
+    );
     assert_eq!(state3.metrics.snapshot().failed, 1);
 
-    // ---- 场景 E：熔断 ----
+    // ---- 场景 E：失败上游进入冷却，清除冷却后恢复 ----
     let mock_counter4 = Arc::new(AtomicU32::new(0));
     spawn_mock(9904, mock_counter4.clone()).await;
-    let state4 = spawn_proxy(8794, 9904, Some(3)).await;
-    {
-        let mut cfg = state4.config.write();
-        cfg.retry.circuit_breaker.failure_threshold = 4;
-        cfg.retry.circuit_breaker.open_duration_secs = 60;
-    }
+    let state4 = spawn_proxy(8794, 9904).await;
+    let key = lb::route_key("mock-model", "mock", "");
     let mut body = chat_body(false);
     body["x_mock_fail"] = json!(500);
-    // 第 1 次请求：1 + 3 重试 = 4 次失败 → 熔断打开 → 上游 500 透传
     let resp = client
         .post("http://127.0.0.1:8794/v1/chat/completions")
         .json(&body)
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 500);
-    assert_eq!(mock_counter4.load(Ordering::SeqCst), 4);
-    // 熔断器按 route 维度隔离，key = `model|provider|upstream_model`，已跳闸
-    assert_eq!(
-        state4
-            .breakers
-            .get(&lb::route_key("mock-model", "mock", ""))
-            .expect("breaker exists")
-            .status()
-            .state,
-        crate::proxy::circuit::BreakerState::Open
-    );
-    // 第 2 次请求：单候选已熔断 → Panic 模式窗口放行 1 次真实试探（打到上游
-    // 得 500），其重试在窗口内被拒绝 → 最终以 CircuitOpen 503 结束
-    let resp = client
-        .post("http://127.0.0.1:8794/v1/chat/completions")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 503);
+    assert_eq!(resp.status(), 500, "全部失败后透传最后一次上游错误");
     assert_eq!(
         mock_counter4.load(Ordering::SeqCst),
-        5,
-        "panic window admits exactly 1 real request"
+        4,
+        "1 次尝试 + 最多 3 次低频重试"
     );
-    let err: Value = resp.json().await.unwrap();
-    assert_eq!(err["error"]["type"], "circuit_open");
+    assert!(
+        state4.cooldowns.contains_key(&key),
+        "失败的上游应进入冷却"
+    );
 
-    // 熔断请求应在日志里留下结构化错误详情（含渠道、连续失败次数、冷却剩余）
+    // 失败请求应留下结构化错误详情（上游错误 + 排查建议）
     let snap = state4.metrics.snapshot();
     let failed_log = snap
         .recent
@@ -428,26 +416,11 @@ async fn smoke_full_chain() {
         .find(|l| l.error_detail.is_some())
         .expect("failed request should carry error_detail");
     let detail = failed_log.error_detail.as_ref().unwrap();
-    assert_eq!(detail.kind, crate::proxy::retry::ErrorKind::CircuitOpen);
-    assert!(
-        detail.summary.contains("Mock"),
-        "summary should name the provider: {}",
-        detail.summary
-    );
-    assert!(detail.hint.is_some(), "熔断错误应附带排查建议");
-    assert!(detail.consecutive_failures.unwrap_or(0) >= 4);
-    assert!(
-        detail.cooldown_remaining_secs.is_some(),
-        "应报告熔断冷却剩余时间"
-    );
+    assert_eq!(detail.kind, crate::proxy::retry::ErrorKind::Upstream);
+    assert!(detail.hint.is_some(), "错误应附带排查建议");
 
-    // 手动重置熔断后恢复
-    state4
-        .breakers
-        .get(&lb::route_key("mock-model", "mock", ""))
-        .expect("breaker exists")
-        .reset();
-    body["x_mock_fail_n"] = json!(0);
+    // 手动清除冷却后恢复
+    state4.cooldowns.remove(&key);
     body["x_mock_fail"] = Value::Null;
     let resp = client
         .post("http://127.0.0.1:8794/v1/chat/completions")
@@ -455,7 +428,7 @@ async fn smoke_full_chain() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200, "recovered after reset");
+    assert_eq!(resp.status(), 200, "recovered after cooldown cleared");
 
     // ---- 场景 F：本地访问令牌语义 ----
     // F1: 令牌为空 + 客户端传任意 API key → 放行 200，且 key 不透传到上游
@@ -534,7 +507,7 @@ async fn smoke_forwards_client_identity_headers() {
         .await
         .expect("bind mock port");
     tokio::spawn(async move { axum::serve(listener, app).await.expect("mock server") });
-    let _state = spawn_proxy(8797, 9911, None).await;
+    let _state = spawn_proxy(8797, 9911).await;
 
     let client = reqwest::Client::new();
     let resp = client
@@ -1131,4 +1104,124 @@ async fn smoke_image_generations() {
         "missing completed event: {text}"
     );
     assert!(text.contains("[DONE]"), "missing [DONE] in: {text}");
+}
+
+// ─────────────── 负载均衡 failover：失败优先切换路由，而非死磕同一上游 ───────────────
+
+/// 固定返回指定状态码的 mock 上游（每次请求都失败），并统计被调用次数
+async fn spawn_failing_mock(port: u16, status: StatusCode, counter: Arc<AtomicU32>) {
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("bind failing mock port");
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (
+                    status,
+                    Json(json!({ "error": { "message": "mock upstream failure" } })),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("failing mock server");
+    });
+}
+
+#[tokio::test]
+async fn smoke_failover_switches_route_on_retriable_error() {
+    // 两个渠道：bad 恒定 429（限流），good 正常。
+    // 期望：请求直接切换到 good 成功，且 bad 只收到 1 次调用
+    // （不在故障渠道上重试）；bad 进入冷却后后续请求完全绕开它。
+    let bad_counter = Arc::new(AtomicU32::new(0));
+    let good_counter = Arc::new(AtomicU32::new(0));
+    spawn_failing_mock(9961, StatusCode::TOO_MANY_REQUESTS, bad_counter.clone()).await;
+    spawn_mock(9962, good_counter.clone()).await;
+
+    let mut cfg = AppConfig::default();
+    cfg.server.port = 8801;
+    // 冷却 30s：保证第 2 个请求时 bad 仍在冷却中
+    cfg.retry = crate::proxy::config::RetryConfig {
+        cooldown_secs: 30,
+        total_timeout_secs: 10,
+        all_failed_retry_interval_secs: 1,
+    };
+    cfg.providers = vec![
+        ProviderConfig {
+            id: "bad".into(),
+            name: "Bad".into(),
+            base_url: "http://127.0.0.1:9961/v1".into(),
+            models: vec!["mock-model".into()],
+            ..ProviderConfig::demo()
+        },
+        ProviderConfig {
+            id: "good".into(),
+            name: "Good".into(),
+            base_url: "http://127.0.0.1:9962/v1".into(),
+            models: vec!["mock-model".into()],
+            ..ProviderConfig::demo()
+        },
+    ];
+    cfg.routes = vec![
+        RouteConfig {
+            model: "mock-model".into(),
+            provider: "bad".into(),
+            ..RouteConfig::default()
+        },
+        RouteConfig {
+            model: "mock-model".into(),
+            provider: "good".into(),
+            ..RouteConfig::default()
+        },
+    ];
+    cfg.load_balance.enabled = true;
+    cfg.load_balance.sticky.enabled = false;
+
+    let state = Arc::new(AppState::new(cfg, std::path::PathBuf::from("smoke.json")));
+    let s = state.clone();
+    tokio::spawn(async move {
+        proxy::serve(s).await.expect("proxy server");
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let client = reqwest::Client::new();
+    let base = "http://127.0.0.1:8801";
+
+    // 第 1 个请求：SWRR 先选 bad → 429 → 立刻 failover 到 good → 200
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&chat_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "应切换到健康渠道后成功");
+    assert_eq!(
+        bad_counter.load(Ordering::SeqCst),
+        1,
+        "429 渠道只应被尝试 1 次，不应在同渠道上重试"
+    );
+    assert_eq!(
+        state.metrics.snapshot().retries,
+        1,
+        "切换渠道计为一次重试（共 2 次上游尝试）"
+    );
+
+    // 第 2 个请求：bad 处于冷却中，应直接走 good
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&chat_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        bad_counter.load(Ordering::SeqCst),
+        1,
+        "冷却中的渠道不应再收到请求"
+    );
+    assert_eq!(good_counter.load(Ordering::SeqCst), 2, "健康渠道承接后续流量");
 }

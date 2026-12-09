@@ -52,16 +52,9 @@ export function mockLog(): RequestLog {
 export const MOCK_CONFIG: AppConfig = {
   server: { host: "127.0.0.1", port: 8787, local_api_key: "" },
   retry: {
-    max_retries: 3,
-    retry_statuses: [408, 429, 500, 502, 503, 529],
-    circuit_breaker: {
-      enabled: true,
-      failure_threshold: 5,
-      open_duration_secs: 3600,
-      probe_interval_secs: 30,
-      recovery_success_threshold: 2,
-      panic_probe_window_secs: 60,
-    },
+    cooldown_secs: 30,
+    total_timeout_secs: 120,
+    all_failed_retry_interval_secs: 5,
   },
   providers: [
     {
@@ -130,8 +123,7 @@ export const MOCK_CONFIG: AppConfig = {
     },
   ],
   load_balance: {
-    enabled: false,
-    strategy: "round_robin",
+    enabled: true,
     sticky: {
       enabled: true,
       session_key_source: { type: "first_user_message" },
@@ -193,7 +185,7 @@ export function mockBreakers(): BreakerMap {
     openai: { state: "closed", consecutive_failures: 0, cooldown_remaining_secs: null },
     deepseek: { state: "closed", consecutive_failures: 1, cooldown_remaining_secs: null },
     anthropic: { state: "closed", consecutive_failures: 0, cooldown_remaining_secs: null },
-    ollama: { state: "half_open", consecutive_failures: 3, cooldown_remaining_secs: null },
+    ollama: { state: "open", consecutive_failures: 3, cooldown_remaining_secs: 18 },
   };
 }
 

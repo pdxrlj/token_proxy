@@ -3,7 +3,6 @@ import type { AppData } from "../hooks/useAppData";
 import type {
   AppConfig,
   CompatIntegrationStatus,
-  LbStrategy,
   SessionKeySource,
 } from "../lib/types";
 import { api } from "../lib/tauri";
@@ -21,13 +20,6 @@ import {
   Upload,
   Zap,
 } from "lucide-react";
-
-const DEFAULT_STATUSES = [408, 429, 500, 502, 503, 529];
-const PRESETS = {
-  "常见(429/5xx)": [408, 429, 500, 502, 503, 529],
-  保守: [429, 503],
-  激进: [408, 429, 500, 502, 503, 504, 529, 520, 524],
-};
 
 export function Settings({ data }: { data: AppData }) {
   const { config, status, save } = data;
@@ -77,12 +69,6 @@ export function Settings({ data }: { data: AppData }) {
   const set = (patch: unknown) => {
     setDraft((d: typeof config) => merge(d, patch));
     setDirty(true);
-  };
-
-  const toggleStatus = (code: number) => {
-    const list = draft.retry.retry_statuses as number[];
-    const next = list.includes(code) ? list.filter((c) => c !== code) : [...list, code].sort();
-    set({ retry: { ...draft.retry, retry_statuses: next } });
   };
 
   // 监听地址与当前生效地址不同 → 保存后需要重新绑定端口
@@ -250,104 +236,68 @@ export function Settings({ data }: { data: AppData }) {
           </div>
         </div>
 
-        {/* 熔断 */}
+        {/* 故障转移（冷却与重试） */}
         <div className="card">
           <div className="card-header">
             <span className="card-title" style={{ display: "flex", alignItems: "center", gap: 7 }}>
-              <Flame size={13} /> 熔断器
+              <Flame size={13} /> 故障转移与重试
             </span>
-            <Switch
-              checked={draft.retry.circuit_breaker.enabled}
-              onChange={(v) => set({ retry: { ...draft.retry, circuit_breaker: { ...draft.retry.circuit_breaker, enabled: v } } })}
-            />
           </div>
           <p style={{ color: "var(--text-3)", fontSize: 12.5, marginBottom: 10, lineHeight: 1.6 }}>
-            上游返回 503 时立即跳闸熔断，暂停对该上游的请求；熔断时长到期后自动探活，
-            连续成功指定次数后完全恢复（含慢启动渐进放量）。全部候选渠道熔断时进入
-            Panic 模式，按窗口限速放行试探请求避免全部硬拒。
+            上游返回限流 / 无响应 / 拒绝连接 / 5xx 时，立即冷却该上游并切换到其它可用渠道；
+            全部上游不可用时按「请求最少 + 响应最快」挑选节点低频重试，直到成功或超出总时限。
+            请求参数类错误（400/422 等）直接返回，不做无效重试。
           </p>
           <div className="form-row">
-            <Field label="连续失败几次后熔断" help="非 503 错误的连续失败跳闸阈值，建议 3-20">
-              <input
-                className="input mono"
-                type="number"
-                min={1}
-                max={100}
-                value={draft.retry.circuit_breaker.failure_threshold}
-                onChange={(e) =>
-                  set({
-                    retry: {
-                      ...draft.retry,
-                      circuit_breaker: { ...draft.retry.circuit_breaker, failure_threshold: Math.min(100, Math.max(1, Number(e.target.value) || 1)) },
-                    },
-                  })
-                }
-              />
-            </Field>
-            <Field label="熔断时长（秒）" help="跳闸后持续断开的时间；默认 3600（1 小时）">
-              <input
-                className="input mono"
-                type="number"
-                min={1}
-                value={draft.retry.circuit_breaker.open_duration_secs}
-                onChange={(e) =>
-                  set({
-                    retry: {
-                      ...draft.retry,
-                      circuit_breaker: { ...draft.retry.circuit_breaker, open_duration_secs: Math.max(1, Number(e.target.value) || 3600) },
-                    },
-                  })
-                }
-              />
-            </Field>
-          </div>
-          <div className="form-row" style={{ marginTop: 10 }}>
-            <Field label="探活间隔（秒）" help="熔断到期后主动探活的轮询间隔，建议 10-60">
+            <Field label="上游冷却时长（秒）" help="失败后暂停使用该上游的时长，建议 10-60">
               <input
                 className="input mono"
                 type="number"
                 min={1}
                 max={3600}
-                value={draft.retry.circuit_breaker.probe_interval_secs}
+                value={draft.retry.cooldown_secs}
                 onChange={(e) =>
                   set({
                     retry: {
                       ...draft.retry,
-                      circuit_breaker: { ...draft.retry.circuit_breaker, probe_interval_secs: Math.min(3600, Math.max(1, Number(e.target.value) || 30)) },
+                      cooldown_secs: Math.min(3600, Math.max(1, Number(e.target.value) || 30)),
                     },
                   })
                 }
               />
             </Field>
-            <Field label="恢复成功阈值" help="半开状态需连续成功几次才完全恢复，建议 1-3">
-              <input
-                className="input mono"
-                type="number"
-                min={1}
-                max={10}
-                value={draft.retry.circuit_breaker.recovery_success_threshold}
-                onChange={(e) =>
-                  set({
-                    retry: {
-                      ...draft.retry,
-                      circuit_breaker: { ...draft.retry.circuit_breaker, recovery_success_threshold: Math.min(10, Math.max(1, Number(e.target.value) || 2)) },
-                    },
-                  })
-                }
-              />
-            </Field>
-            <Field label="Panic 窗口（秒）" help="全部候选熔断时，最早熔断者按此窗口限速放行试探">
+            <Field label="单次请求总时限（秒）" help="故障转移的最大耗时上限，超时返回最后一次错误">
               <input
                 className="input mono"
                 type="number"
                 min={1}
                 max={3600}
-                value={draft.retry.circuit_breaker.panic_probe_window_secs}
+                value={draft.retry.total_timeout_secs}
                 onChange={(e) =>
                   set({
                     retry: {
                       ...draft.retry,
-                      circuit_breaker: { ...draft.retry.circuit_breaker, panic_probe_window_secs: Math.min(3600, Math.max(1, Number(e.target.value) || 60)) },
+                      total_timeout_secs: Math.min(3600, Math.max(1, Number(e.target.value) || 120)),
+                    },
+                  })
+                }
+              />
+            </Field>
+            <Field label="全部不可用时重试间隔（秒）" help="所有上游都不可用时的低频重试节奏，避免进一步触发限流">
+              <input
+                className="input mono"
+                type="number"
+                min={1}
+                max={600}
+                value={draft.retry.all_failed_retry_interval_secs}
+                onChange={(e) =>
+                  set({
+                    retry: {
+                      ...draft.retry,
+                      all_failed_retry_interval_secs: Math.min(
+                        600,
+                        Math.max(1, Number(e.target.value) || 5),
+                      ),
                     },
                   })
                 }
@@ -355,56 +305,6 @@ export function Settings({ data }: { data: AppData }) {
             </Field>
           </div>
         </div>
-      </div>
-
-      {/* 重试策略 */}
-      <div className="card">
-        <div className="card-header">
-          <span className="card-title" style={{ display: "flex", alignItems: "center", gap: 7 }}>
-            <RotateCcw size={13} /> 重试策略
-          </span>
-          <div style={{ display: "flex", gap: 6 }}>
-            {Object.entries(PRESETS).map(([label, codes]) => (
-              <button
-                key={label}
-                className="chip toggle"
-                onClick={() => set({ retry: { ...draft.retry, retry_statuses: codes } })}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-        <p style={{ color: "var(--text-3)", fontSize: 12.5, marginBottom: 10, lineHeight: 1.6 }}>
-          同渠道失败后采用指数退避重试（退避基数为内部参数，自动管理）。
-          503 由熔断器接管，不参与同渠道重试。4xx 业务错误（400/401/403/404）永不重试。
-        </p>
-        <div className="form-row">
-          <Field label="最大重试次数" help="同渠道退避重试的最大次数（不含首次），建议 0-10">
-            <input
-              className="input mono"
-              type="number"
-              min={0}
-              max={10}
-              value={draft.retry.max_retries}
-              onChange={(e) => set({ retry: { ...draft.retry, max_retries: Math.min(10, Math.max(0, Number(e.target.value) || 0)) } })}
-            />
-          </Field>
-        </div>
-        <div style={{ height: 10 }} />
-        <Field label="可重试的状态码" help="点击切换；503 由熔断器独立处理，是否在此列表中不影响熔断行为">
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-            {DEFAULT_STATUSES.map((c) => (
-              <button
-                key={c}
-                className={`chip toggle ${draft.retry.retry_statuses.includes(c) ? "on" : ""}`}
-                onClick={() => toggleStatus(c)}
-              >
-                {c}
-              </button>
-            ))}
-          </div>
-        </Field>
       </div>
 
       {/* 负载均衡 */}
@@ -418,29 +318,14 @@ export function Settings({ data }: { data: AppData }) {
             onChange={(v) => set({ load_balance: { ...draft.load_balance, enabled: v } })}
           />
         </div>
-        <p style={{ color: "var(--text-3)", fontSize: 12.5, marginBottom: 10 }}>
-          同一模型名配置多条路由时，在候选上游间进行负载均衡。支持按响应速度自动选择最快的上游。
+        <p style={{ color: "var(--text-3)", fontSize: 12.5, marginBottom: 10, lineHeight: 1.6 }}>
+          同一模型名配置多条路由时，按加权轮询在「未冷却」的候选上游间分配请求；
+          失败的渠道会先冷却，再由其它渠道承接，无需额外配置策略。
         </p>
-        <div className="form-row">
-          <Field label="均衡策略">
-            <select
-              className="select"
-              value={draft.load_balance?.strategy ?? "round_robin"}
-              onChange={(e) => set({ load_balance: { ...draft.load_balance, strategy: e.target.value as LbStrategy } })}
-            >
-              <option value="round_robin">平滑轮询 (SWRR)</option>
-              <option value="fastest_response">最快响应 (Fastest Response)</option>
-              <option value="weighted">平滑加权轮询 (SWRR Weighted)</option>
-              <option value="random">随机 (Random)</option>
-              <option value="least_connections">最少连接 (Least Connections)</option>
-            </select>
-          </Field>
-        </div>
-        <div style={{ height: 10 }} />
         <div className="switch-row">
           <div className="text">
             <b>会话粘性 (Sticky Session)</b>
-            <span>同一会话的请求始终路由到同一上游，防止重试/多轮对话丢失上下文</span>
+            <span>同一会话优先复用上次成功的上游，多轮对话缓存更友好；目标冷却中时自动重选</span>
           </div>
           <Switch
             checked={draft.load_balance?.sticky?.enabled ?? false}
@@ -765,24 +650,17 @@ function makeSessionKeySource(type: string, prev: SessionKeySource | undefined):
 }
 
 /**
- * 旧配置兼容：将 cooldown_secs → open_duration_secs，
- * 补全新增的 circuit breaker 字段默认值。
+ * 旧配置兼容：补全新增字段的默认值（后端 serde 也会补，前端兜底一次）。
  */
 function migrateCb(cfg: AppConfig): AppConfig {
-  const cb = cfg.retry?.circuit_breaker;
-  if (cb) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const anyCb = cb as any;
-    if (anyCb.cooldown_secs != null && anyCb.open_duration_secs == null) {
-      anyCb.open_duration_secs = anyCb.cooldown_secs;
-      delete anyCb.cooldown_secs;
-    }
-    if (anyCb.open_duration_secs == null) anyCb.open_duration_secs = 3600;
-    if (anyCb.probe_interval_secs == null) anyCb.probe_interval_secs = 30;
-    if (anyCb.recovery_success_threshold == null) anyCb.recovery_success_threshold = 2;
-    if (anyCb.panic_probe_window_secs == null) anyCb.panic_probe_window_secs = 60;
+  // 旧配置快照可能没有新的 retry 字段（max_retries/circuit_breaker 已被移除）
+  // 或 compat 段，前端兜底补齐
+  const retry = cfg.retry as Partial<AppConfig["retry"]>;
+  if (retry.cooldown_secs == null) (retry as AppConfig["retry"]).cooldown_secs = 30;
+  if (retry.total_timeout_secs == null) (retry as AppConfig["retry"]).total_timeout_secs = 120;
+  if (retry.all_failed_retry_interval_secs == null) {
+    (retry as AppConfig["retry"]).all_failed_retry_interval_secs = 5;
   }
-  // 旧配置快照可能没有 compat 段（Rust 端 serde default 会补，前端兜底一次）
   if (!cfg.compat) {
     cfg.compat = {
       claude_code_default_model: "",

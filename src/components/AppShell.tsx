@@ -41,7 +41,7 @@ const PAGE_TITLES: Record<PageKey, { title: string; sub: string }> = {
   users: { title: "访问控制", sub: "管理调用者、Key 与请求限额" },
   logs: { title: "请求日志", sub: "追踪每次转发的上下文与结果" },
   dataset: { title: "数据归档", sub: "存储成功请求的 prompt 与 completion" },
-  settings: { title: "运行设置", sub: "重试、熔断与服务参数配置" },
+  settings: { title: "运行设置", sub: "故障转移、负载均衡与服务参数配置" },
 };
 
 export function AppShell({
@@ -57,7 +57,6 @@ export function AppShell({
 }) {
   const st = data.status;
   const openBreakers = Object.entries(data.breakers).filter(([, b]) => b.state === "open");
-  const halfOpen = Object.entries(data.breakers).some(([, b]) => b.state === "half_open");
   const broken = openBreakers.length > 0;
   const down = !!st && !st.running;
 
@@ -135,12 +134,7 @@ export function AppShell({
             ) : broken ? (
               <span className="pill warn">
                 <Activity size={13} />
-                熔断中 · {openBreakers.length} 个上游故障
-              </span>
-            ) : halfOpen ? (
-              <span className="pill warn">
-                <Activity size={13} />
-                探活中 · 等待上游恢复
+                冷却中 · {openBreakers.length} 个上游暂不可用
               </span>
             ) : st?.running ? (
               <span className="pill ok">
@@ -156,15 +150,15 @@ export function AppShell({
           </div>
         </div>
 
-        {/* 全局熔断告警栏 */}
+        {/* 全局上游冷却告警栏 */}
         {broken && (
           <div className="breaker-alert-bar">
             <TriangleAlert size={15} className="breaker-alert-icon" />
             <div className="breaker-alert-body">
               <span className="breaker-alert-title">
                 {openBreakers.length === 1
-                  ? `上游 ${openBreakers[0][0]} 已熔断`
-                  : `${openBreakers.length} 个上游已熔断：${openBreakers.map(([k]) => k).join("、")}`}
+                  ? `上游 ${openBreakers[0][0]} 冷却中`
+                  : `${openBreakers.length} 个上游冷却中：${openBreakers.map(([k]) => k).join("、")}`}
               </span>
               <div className="breaker-alert-chips">
                 {openBreakers.map(([pid, b]) => (
@@ -172,7 +166,7 @@ export function AppShell({
                     {pid}
                     {b.cooldown_remaining_secs != null && b.cooldown_remaining_secs > 0
                       ? ` · ${fmtCooldown(b.cooldown_remaining_secs)}`
-                      : " · 即将探活"}
+                      : " · 即将恢复"}
                   </span>
                 ))}
               </div>

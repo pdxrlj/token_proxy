@@ -1221,6 +1221,11 @@ body {
   white-space: nowrap;
 }
 
+/* 模型名可点击重命名：hover 给出可交互提示 */
+.route-group-head .model:hover {
+  color: var(--accent-strong);
+}
+
 .route-group-head .spacer {
   flex: 1;
 }

@@ -1,9 +1,8 @@
-use crate::proxy::circuit::CircuitBreaker;
 use crate::proxy::config::{AppConfig, Candidate, ProviderConfig, RouteConfig};
 use crate::proxy::db::{build_finetune_jsonl, spawn_insert, InsertRecord};
 use crate::proxy::headers::apply_upstream_response_headers;
 use crate::proxy::lb;
-use crate::proxy::retry::{backoff_delay, ErrorContext, ProxyError};
+use crate::proxy::retry::{ErrorContext, ProxyError};
 use crate::proxy::state::{AppState, RequestLog};
 use crate::proxy::upstream::{
     call_upstream, detect_cache_hit, extract_cached_tokens, forward_raw, forward_sse,
@@ -17,14 +16,6 @@ use axum::{Json, Router};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::warn;
-
-/// 单个请求的"重试 × failover"总耗时上限（秒）。
-///
-/// 默认 `max_retries = 3` 时，最坏情况为 `候选数 × (3+1)` 次上游调用，
-/// 叠加指数退避与上游超时，总耗时可达数分钟，远超客户端超时窗口——
-/// 客户端早已断开，代理侧的重试全部白费，还会堆积占用连接与内存。
-/// 设定全局上限后，超时即快速失败，把响应时间控制在可预期的范围内。
-const TOTAL_REQUEST_TIMEOUT_SECS: u64 = 120;
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -576,22 +567,20 @@ where
     res
 }
 
-/// 路由上下文：从配置中解析出的负载均衡、重试、熔断配置和候选列表。
+// ─────────────────────────── 路由上下文 ───────────────────────────
+
+/// 路由上下文：候选列表 + 简化的故障转移配置 + 会话粘性信息。
 struct RoutingContext {
-    lb_cfg: crate::proxy::config::LoadBalanceConfig,
+    lb_enabled: bool,
+    sticky_cfg: crate::proxy::config::StickyConfig,
     retry_cfg: crate::proxy::config::RetryConfig,
-    breaker_cfg: crate::proxy::config::CircuitBreakerConfig,
     /// 候选列表（已 clone 出 read lock）：(provider, route)
     candidates: Vec<(ProviderConfig, Option<RouteConfig>)>,
-    /// 负载均衡选中的初始候选索引
-    selected_idx: usize,
     /// 会话标识（粘性路由用；未启用或提取失败时为 None）
     session_key: Option<String>,
 }
 
-/// 解析路由上下文：候选路由 + 负载均衡选择 + 重试/熔断配置。
-///
-/// 在 read lock 内完成候选解析和 LB 选择，然后 clone 出锁外。
+/// 解析路由上下文：候选路由 + 故障转移/粘性配置。
 fn resolve_routing_context(
     state: &Arc<AppState>,
     headers: &HeaderMap,
@@ -617,51 +606,15 @@ fn resolve_routing_context(
         return Err(e);
     }
 
-    let lb_cfg = cfg.load_balance.clone();
-    let breaker_cfg = cfg.retry.circuit_breaker.clone();
+    let lb_enabled = cfg.load_balance.enabled;
+    let sticky_cfg = cfg.load_balance.sticky.clone();
+    let retry_cfg = cfg.retry.clone();
 
     // 提取会话 Key（用于粘性路由）
-    let session_key = if lb_cfg.sticky.enabled {
-        lb::extract_session_key(headers, body, &lb_cfg.sticky.session_key_source)
+    let session_key = if sticky_cfg.enabled {
+        lb::extract_session_key(headers, body, &sticky_cfg.session_key_source)
     } else {
         None
-    };
-
-    // eligible 子集：过滤掉熔断中的候选（保留 CLOSED / HALF_OPEN / OPEN-已到期）。
-    // 熔断未启用时不过滤。全部候选熔断时子集为空——从首个候选起轮转，
-    // 在 route_and_call 的 Panic 分支统一处理（最早熔断者限速放行）。
-    let eligible: Vec<usize> = if breaker_cfg.enabled {
-        candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                let key = lb::route_key_for_candidate(model, c);
-                state
-                    .breakers
-                    .get(&key)
-                    .map(|b| b.is_eligible(&breaker_cfg))
-                    .unwrap_or(true)
-            })
-            .map(|(i, _)| i)
-            .collect()
-    } else {
-        (0..candidates.len()).collect()
-    };
-
-    // 负载均衡选择（在 read lock 内完成，因为 select 需要引用候选）；
-    // 选择范围限定在 eligible 子集上，选中者保证未被熔断拦截
-    let selected_idx = if lb_cfg.enabled && candidates.len() > 1 && !eligible.is_empty() {
-        lb::select(
-            state,
-            &candidates,
-            model,
-            session_key.as_deref(),
-            &lb_cfg,
-            Some(&eligible),
-        )
-        .unwrap_or(eligible[0])
-    } else {
-        0
     };
 
     // Clone 候选数据出 read lock
@@ -671,28 +624,110 @@ fn resolve_routing_context(
         .collect();
 
     Ok(RoutingContext {
-        lb_cfg,
-        retry_cfg: cfg.retry.clone(),
-        breaker_cfg: cfg.retry.circuit_breaker.clone(),
+        lb_enabled,
+        sticky_cfg,
+        retry_cfg,
         candidates,
-        selected_idx,
         session_key,
     })
 }
 
-/// 路由 + 负载均衡 + 熔断 + 重试 + failover 循环。
+/// 把候选表包装为 `Candidate` 视图（供负载均衡选择）。
+fn candidate_view(
+    candidates: &[(ProviderConfig, Option<RouteConfig>)],
+) -> Vec<Candidate<'_>> {
+    candidates
+        .iter()
+        .enumerate()
+        .map(|(i, (p, r))| Candidate {
+            provider: p,
+            route: r.as_ref(),
+            index: i,
+        })
+        .collect()
+}
+
+/// 候选的 route_key（`model|provider_id|upstream_model`）。
+fn candidate_key(
+    model: &str,
+    candidate: &(ProviderConfig, Option<RouteConfig>),
+) -> String {
+    let upstream = candidate
+        .1
+        .as_ref()
+        .map(|r| r.upstream_model.as_str())
+        .unwrap_or("");
+    lb::route_key(model, &candidate.0.id, upstream)
+}
+
+// ─────────────────────────── 失败分类 ───────────────────────────
+
+/// 上游失败的处置方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureKind {
+    /// 请求本身不合法：换渠道也不会成功，直接返回客户端
+    Request,
+    /// 上游临时性故障（限流 / 无响应 / 拒绝连接 / 5xx）：冷却 + 切换，可低频重试
+    Transient,
+    /// 上游节点配置性问题（认证 / 余额 / 模型不存在等）：冷却 + 切换，但不做低频重试
+    NodeConfig,
+}
+
+/// 对错误分类。
+fn classify_failure(e: &ProxyError) -> FailureKind {
+    match e {
+        ProxyError::Network(_) | ProxyError::Timeout(_) => FailureKind::Transient,
+        ProxyError::Upstream { status, .. } => match *status {
+            // 请求参数类：同一条请求换渠道也不会成功
+            400 | 405 | 409 | 413 | 415 | 422 => FailureKind::Request,
+            // 上游临时性故障
+            408 | 425 | 429 | 500..=599 => FailureKind::Transient,
+            // 该渠道的 Key / 余额 / 模型权限问题：换渠道有机会成功
+            401 | 402 | 403 | 404 => FailureKind::NodeConfig,
+            _ => FailureKind::Transient,
+        },
+        // 其它错误（路由不存在 / 鉴权 / 配额 / IO）不属于上游故障
+        _ => FailureKind::Request,
+    }
+}
+
+/// 全部上游不可用时的低频重试上限（内部固定参数，避免无限等待）。
+const MAX_ALL_FAILED_RETRIES: u32 = 3;
+
+/// 全部上游不可用时，按「累计请求最少 → 平均响应最快 → 索引最小」挑选节点。
+fn pick_degraded_candidate(
+    state: &AppState,
+    model: &str,
+    candidates: &[(ProviderConfig, Option<RouteConfig>)],
+) -> usize {
+    let mut best = 0usize;
+    let mut best_key = (u64::MAX, u64::MAX);
+    for (i, candidate) in candidates.iter().enumerate() {
+        let key = candidate_key(model, candidate);
+        let usage = lb::usage_count(state, &key);
+        // 无延迟样本视为最慢（u64::MAX）；有样本按 EWMA 平均耗时比较
+        let latency = lb::avg_latency_ms(state, &key).unwrap_or(u64::MAX);
+        if (usage, latency) < best_key {
+            best_key = (usage, latency);
+            best = i;
+        }
+    }
+    best
+}
+
+// ─────────────────────────── 路由主循环 ───────────────────────────
+
+/// 路由 + 故障转移循环（简化版）。
 ///
 /// # 流程
-/// 1. 解析路由上下文（候选 + LB 选择）
-/// 2. 对选中候选执行请求：熔断检查 → 在途计数 → 调用上游
-/// 3. 成功则记录延迟并返回；失败则按重试策略退避重试
-/// 4. 重试耗尽或熔断打开时，若还有候选 → failover 到下一候选
-///    （无论负载均衡开关是否启用，故障切换始终生效）
-///
-/// # 粘性保证
-/// 重试始终在同一候选上进行（不切换上游），避免上游缓存失效；
-/// 仅在熔断打开或重试耗尽时才 failover，且 failover 成功后
-/// 会把粘性记录更新到实际成功的候选，后续同会话请求直达健康上游。
+/// 1. 在"未冷却"的候选里按加权轮询选一个（粘性命中优先）；
+/// 2. 调用上游，成功即返回；
+/// 3. 失败时按错误分类处理：
+///    - 请求类错误（400/422 等）→ 直接返回客户端（重试无意义）；
+///    - 上游故障 → 该候选进入冷却，**立即切换**到下一个可用候选；
+/// 4. 全部候选不可用 → 按「累计请求最少 + 平均响应最快」挑一个节点，
+///    以 `all_failed_retry_interval_secs` 低频等待后重试（最多 [`MAX_ALL_FAILED_RETRIES`] 次）；
+/// 5. 全程受 `total_timeout_secs` 总时限约束，超时返回最后一次错误。
 pub(crate) async fn route_and_call(
     state: &Arc<AppState>,
     headers: &HeaderMap,
@@ -706,34 +741,31 @@ pub(crate) async fn route_and_call(
         .filter(|m| !m.is_empty())
         .ok_or_else(|| ProxyError::BadRequest("model is required".into()))?;
 
-    // ── 1. 解析路由上下文 ──
+    // ── 1. 解析候选与配置 ──
     let ctx = resolve_routing_context(state, headers, body, model)?;
     let RoutingContext {
-        lb_cfg,
+        lb_enabled,
+        sticky_cfg,
         retry_cfg,
-        breaker_cfg,
         candidates,
-        selected_idx,
         session_key,
     } = ctx;
 
     let total_candidates = candidates.len();
-    let mut current_idx = selected_idx;
-    let mut attempt: u32 = 0;
-    let mut candidates_tried: usize = 1;
-    // 全局 deadline：限制"重试 × failover"的总耗时。
-    // 默认 max_retries=3 时，最坏情况每候选 4 次尝试 × N 个候选，
-    // 叠加指数退避可达数分钟，远超客户端超时，全部工作都会白费。
-    let deadline = Instant::now() + Duration::from_secs(TOTAL_REQUEST_TIMEOUT_SECS);
-    // Panic 放行标记：本轮请求是"全部候选熔断"后的限速试探，
-    // 跳过熔断检查直接调用（结果仍上报熔断器驱动状态转换）
-    let mut panic_bypass = false;
+    let deadline = Instant::now() + Duration::from_secs(retry_cfg.total_timeout_secs.max(1));
+    let cooldown_secs = retry_cfg.cooldown_secs;
+    let retry_interval = Duration::from_secs(retry_cfg.all_failed_retry_interval_secs.max(1));
 
-    // 收集"最后一次失败"的上下文，用于出错时生成结构化错误详情。
-    // 每次进入候选时更新，因此最终保留的是失败发生的那个候选的信息。
-    let mut last_ctx: ErrorContext;
+    // 本请求内已尝试过的候选：正常选择时跳过（它们已进入冷却），
+    // 避免同一请求反复撞同一节点；进入"全部故障"低频重试阶段后按评分重新挑。
+    let mut tried: Vec<usize> = Vec::with_capacity(total_candidates);
+    let mut attempts: u32 = 0;
+    let mut degraded_retries: u32 = 0;
+    // 是否出现过"临时性故障"：全部节点只剩配置类错误（401/404 等）时无需低频重试
+    let mut saw_transient = false;
+    let mut last_ctx = ErrorContext::default();
+    let mut last_error: Option<ProxyError> = None;
 
-    // 用闭包统一构造错误：附带上下文后返回，避免每个 return 点重复拼装。
     let fail = |e: ProxyError,
                 ctx: &ErrorContext,
                 log: &mut RequestLog|
@@ -743,12 +775,81 @@ pub(crate) async fn route_and_call(
     };
 
     loop {
+        // 总时限兜底：即使候选/冷却状态复杂，也保证请求在有限时间内结束
+        if Instant::now() >= deadline {
+            let e = last_error.unwrap_or_else(|| {
+                ProxyError::Timeout(format!(
+                    "单个请求总耗时超过 {}s 上限",
+                    retry_cfg.total_timeout_secs
+                ))
+            });
+            return fail(e, &last_ctx, log);
+        }
+
+        // ── 2. 选择候选 ──
+        let healthy: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(i, candidate)| {
+                !tried.contains(i) && !lb::is_cooling(state, &candidate_key(model, candidate))
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        let current_idx = if !healthy.is_empty() {
+            // 正常路径：多候选用加权轮询（含粘性），单候选直接使用
+            if lb_enabled && healthy.len() > 1 {
+                let view = candidate_view(&candidates);
+                lb::select(
+                    state,
+                    &view,
+                    model,
+                    session_key.as_deref(),
+                    &sticky_cfg,
+                    Some(&healthy),
+                )
+                .unwrap_or(healthy[0])
+            } else {
+                healthy[0]
+            }
+        } else {
+            // ── 3. 全部候选不可用：低频等待重试 ──
+            // 只有"临时性故障"才值得等待重试；全是配置类错误时直接返回，
+            // 避免让客户端白等一个冷却周期。
+            if degraded_retries >= MAX_ALL_FAILED_RETRIES || !saw_transient {
+                let e = last_error
+                    .unwrap_or_else(|| ProxyError::CircuitOpen("全部上游冷却中".into()));
+                return fail(e, &last_ctx, log);
+            }
+            let idx = pick_degraded_candidate(state, model, &candidates);
+            let key = candidate_key(model, &candidates[idx]);
+            // 至少等到冷却结束，并保持低频节奏（避免频繁轮询进一步触发限流）
+            let wait = Duration::from_secs(lb::cooldown_remaining_secs(state, &key))
+                .max(retry_interval);
+            if Instant::now() + wait >= deadline {
+                // 剩余总时限不够再试一次：直接返回最后一次错误，避免无效等待
+                let e = last_error
+                    .unwrap_or_else(|| ProxyError::CircuitOpen("全部上游冷却中".into()));
+                return fail(e, &last_ctx, log);
+            }
+            warn!(
+                provider = %candidates[idx].0.id,
+                model = %model,
+                wait_secs = wait.as_secs(),
+                "all candidates unavailable, degraded retry after cooldown"
+            );
+            tokio::time::sleep(wait).await;
+            degraded_retries += 1;
+            // 低频阶段允许重新尝试此前失败的候选（冷却已结束或被主动放行）
+            tried.clear();
+            idx
+        };
+
         let (provider, route) = &candidates[current_idx];
         let body = apply_overrides(body, route.as_ref());
 
         log.provider = Some(provider.name.clone());
         log.provider_id = Some(provider.id.clone());
-
         // 记录实际转发给上游的模型名（经 upstream_model 改写后）
         if let Some(m) = body.get("model").and_then(|m| m.as_str()) {
             if m != model {
@@ -756,116 +857,42 @@ pub(crate) async fn route_and_call(
             }
         }
 
-        let upstream_model_str = route
-            .as_ref()
-            .map(|r| r.upstream_model.as_str())
-            .unwrap_or("");
-        let inflight_key = lb::route_key(model, &provider.id, upstream_model_str);
-
-        // 熔断器按 route 维度隔离（model|provider|upstream_model）：
-        // 若按 provider 共享，某个 model 的故障会连带熔断该 provider 上的
-        // 所有其它健康 model，故障域被不必要地放大。
-        let breaker = state
-            .breakers
-            .entry(inflight_key.clone())
-            .or_insert_with(|| Arc::new(CircuitBreaker::new()))
-            .clone();
-
-        // 更新当前候选的错误上下文（熔断状态需在此处采样）
-        let breaker_status = breaker.status();
+        let route_key = candidate_key(model, &candidates[current_idx]);
         last_ctx = ErrorContext {
             provider: Some(provider.name.clone()),
             provider_id: Some(provider.id.clone()),
-            upstream_model: if upstream_model_str.is_empty() {
-                None
-            } else {
-                Some(upstream_model_str.to_string())
-            },
+            upstream_model: route
+                .as_ref()
+                .map(|r| r.upstream_model.clone())
+                .filter(|u| !u.is_empty()),
             endpoint: Some(provider.endpoint(path)),
-            candidates_tried: Some(candidates_tried),
+            candidates_tried: Some(tried.len().max(1)),
             total_candidates: Some(total_candidates),
-            retries: Some(attempt),
-            consecutive_failures: Some(breaker_status.consecutive_failures),
-            cooldown_remaining_secs: cooldown_remaining_secs(&breaker, &breaker_cfg),
+            retries: Some(attempts.saturating_sub(1)),
+            consecutive_failures: None,
+            cooldown_remaining_secs: Some(lb::cooldown_remaining_secs(state, &route_key)),
         };
 
-        // ── 2. 熔断检查：打开时 failover 到下一候选 ──
-        // panic_bypass：本轮是 Panic 试探（已抢占窗口名额），跳过检查直接放行
-        if breaker_cfg.enabled && !panic_bypass && breaker.before_request(&breaker_cfg).is_err() {
-            if candidates_tried < total_candidates {
-                warn!(
-                    provider = %provider.id,
-                    model = %model,
-                    "circuit open, failing over to next candidate"
-                );
-                current_idx = (current_idx + 1) % total_candidates;
-                candidates_tried += 1;
-                attempt = 0;
-                continue;
-            }
-            // 全部候选均已熔断 → Panic 模式：让"最早熔断"的渠道按窗口限速
-            // 放行真实请求作为试探。既避免单次偶发 503 把唯一渠道硬拒整个
-            // 熔断时长，试探频率又受窗口约束，不会打死尚未恢复的上游。
-            match claim_panic_probe(
-                state,
-                model,
-                &candidates,
-                breaker_cfg.panic_probe_window_secs,
-            ) {
-                Some(idx) => {
-                    warn!(
-                        provider = %candidates[idx].0.id,
-                        model = %model,
-                        window_secs = breaker_cfg.panic_probe_window_secs,
-                        "all candidates circuit-open, panic probe admitted"
-                    );
-                    current_idx = idx;
-                    panic_bypass = true;
-                    continue;
-                }
-                None => {
-                    return fail(
-                        ProxyError::CircuitOpen(provider.name.clone()),
-                        &last_ctx,
-                        log,
-                    );
-                }
-            }
+        // ── 4. 调用上游 ──
+        attempts += 1;
+        if attempts > 1 {
+            state.metrics.inc_retries();
+            log.retries = attempts - 1;
+            state.metrics.record(log.clone());
+            state.emit_log(log);
         }
-        // Panic 放行仅对单次调用生效；后续重试 / 再进入仍要走熔断检查
-        panic_bypass = false;
+        lb::record_usage(state, &route_key);
+        let inflight = lb::InFlightGuard::new(state.clone(), &route_key);
+        let started = Instant::now();
+        // 单次调用超时封顶：不超过渠道配置，也不超过请求剩余总时限
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_cap = Duration::from_secs(provider.timeout_secs.max(30)).min(remaining);
 
-        // ── 3. 在途计数 + 调用上游 ──
-        // guard 在构造时 inc_in_flight，析构时自动归还，
-        // 保证任何提前返回路径（含 `?` 与 failover `continue`）都不会漏还。
-        let inflight_guard = lb::InFlightGuard::new(state.clone(), &inflight_key);
-        let call_started = Instant::now();
-
-        // 透传客户端请求头：让上游看到的请求与客户端直连时一致
-        match call_upstream(state, provider, path, body.clone(), headers).await {
+        match call_upstream(state, provider, path, body, headers, timeout_cap).await {
             Ok(outcome) => {
-                // 成功：记录延迟样本，返回结果
-                breaker.on_success(&breaker_cfg);
-                let latency_ms = call_started.elapsed().as_millis() as u64;
-                lb::record_latency(state, &inflight_key, latency_ms);
-
-                if matches!(outcome, UpstreamOutcome::Stream(_)) {
-                    // 流式：计数必须持有到 SSE 流真正结束，不能在这里归还。
-                    // 把 guard 的所有权转移给调用方，由其在流结束时归还，
-                    // 否则 LeastConnections 策略下所有候选恒为 0 而失效。
-                    return Ok(UpstreamOutcome::StreamWithGuard {
-                        resp: match outcome {
-                            UpstreamOutcome::Stream(r) => r,
-                            _ => unreachable!(),
-                        },
-                        guard: inflight_guard,
-                    });
-                }
-                // 非流式：响应已完整接收，立即归还计数
-                inflight_guard.release();
-                // failover 成功后把粘性更新到实际成功的候选，
-                // 避免同会话下一个请求又撞回故障上游
-                if current_idx != selected_idx && lb_cfg.sticky.enabled {
+                lb::clear_cooldown(state, &route_key);
+                lb::record_latency(state, &route_key, started.elapsed().as_millis() as u64);
+                if sticky_cfg.enabled {
                     if let Some(key) = session_key.as_deref() {
                         let cand = Candidate {
                             provider,
@@ -875,112 +902,48 @@ pub(crate) async fn route_and_call(
                         lb::record_sticky(state, key, current_idx, &cand, model);
                     }
                 }
-                log.retries = attempt;
+                log.retries = attempts.saturating_sub(1);
+                if matches!(outcome, UpstreamOutcome::Stream(_)) {
+                    // 流式：guard 随 SSE 流转移，在流真正结束时归还在途计数
+                    return Ok(UpstreamOutcome::StreamWithGuard {
+                        resp: match outcome {
+                            UpstreamOutcome::Stream(r) => r,
+                            _ => unreachable!(),
+                        },
+                        guard: inflight,
+                    });
+                }
+                inflight.release();
                 return Ok(outcome);
             }
-            Err(e) if e.is_503() => {
-                // ── 503 专用分支（优先于一切重试判定，与 retry_statuses 无关）──
-                // 上游明确表示"服务不可用"：立即跳闸熔断 + 跳过同渠道退避重试，
-                // 直接 failover 到下一候选。重试一个正在 503 的上游大概率
-                // 只是白等退避时间，还会放大其压力。
-                if breaker_cfg.enabled {
-                    breaker.trip_now();
-                }
-                drop(inflight_guard);
-                if candidates_tried < total_candidates && Instant::now() < deadline {
-                    warn!(
-                        provider = %provider.id,
-                        model = %model,
-                        "upstream 503, circuit tripped immediately, failing over"
-                    );
-                    current_idx = (current_idx + 1) % total_candidates;
-                    candidates_tried += 1;
-                    attempt = 0;
-                    continue;
-                }
-                let mut ctx = last_ctx.clone();
-                ctx.candidates_tried = Some(candidates_tried);
-                ctx.retries = Some(attempt);
-                return fail(e, &ctx, log);
-            }
-            Err(e) if e.retriable(&retry_cfg) && attempt < retry_cfg.max_retries => {
-                // 可重试错误：退避后重试（同一候选，保持上下文）
-                if breaker_cfg.enabled {
-                    breaker.on_failure(&breaker_cfg);
-                }
-                drop(inflight_guard);
-
-                // 全局 deadline 检查：退避后可能已超时，此时再重试毫无意义
-                let delay = backoff_delay(attempt + 1);
-                if Instant::now() + delay > deadline {
-                    warn!(
-                        provider = %provider.id,
-                        model = %model,
-                        error = %e,
-                        "request deadline reached, aborting retries"
-                    );
-                    // 用 Timeout 包装，让详情里能体现"总耗时超限"这一真实原因
-                    let wrapped = ProxyError::Timeout(format!(
-                        "单个请求总耗时超过 {}s 上限（已重试 {} 次，最近一次错误：{}）",
-                        TOTAL_REQUEST_TIMEOUT_SECS, attempt, e
-                    ));
-                    return fail(wrapped, &last_ctx, log);
-                }
-
-                attempt += 1;
-                state.metrics.inc_retries();
-                log.retries = attempt;
-                // 推送重试更新（前端看到 retries 变化）
-                state.metrics.record(log.clone());
-                state.emit_log(log);
-                warn!(
-                    provider = %provider.id,
-                    model = %model,
-                    attempt,
-                    error = %e,
-                    "retrying upstream call"
-                );
-                tokio::time::sleep(delay).await;
-            }
             Err(e) => {
-                // 不可重试或重试耗尽：failover 到下一候选
-                if breaker_cfg.enabled {
-                    breaker.on_failure(&breaker_cfg);
+                drop(inflight);
+                let kind = classify_failure(&e);
+                if kind == FailureKind::Request {
+                    // 请求本身不合法：换渠道也不会成功，直接返回客户端
+                    return fail(e, &last_ctx, log);
                 }
-                drop(inflight_guard);
-                if candidates_tried < total_candidates && Instant::now() < deadline {
-                    warn!(
-                        provider = %provider.id,
-                        model = %model,
-                        error = %e,
-                        "exhausted retries, failing over to next candidate"
-                    );
-                    current_idx = (current_idx + 1) % total_candidates;
-                    candidates_tried += 1;
-                    attempt = 0;
-                    continue;
+                if kind == FailureKind::Transient {
+                    saw_transient = true;
                 }
-                if candidates_tried >= total_candidates {
-                    // 所有候选都试过了：把"试过几个候选"补进上下文再返回
-                    let mut ctx = last_ctx.clone();
-                    ctx.candidates_tried = Some(candidates_tried);
-                    ctx.retries = Some(attempt);
-                    return fail(e, &ctx, log);
+                if !tried.contains(&current_idx) {
+                    tried.push(current_idx);
                 }
-                // deadline 耗尽：不再 failover，直接返回最后的错误
+                // 冷却该上游：后续请求会跳过它；本请求立即切换到其它健康候选
+                lb::mark_cooldown(state, &route_key, cooldown_secs);
+                // 错误详情里同步最新的候选/冷却信息，便于前端定位
+                last_ctx.cooldown_remaining_secs = Some(cooldown_secs);
+                last_ctx.candidates_tried = Some(tried.len().max(1));
+                last_ctx.retries = Some(attempts.saturating_sub(1));
                 warn!(
                     provider = %provider.id,
                     model = %model,
                     error = %e,
-                    "request deadline reached, aborting failover"
+                    cooldown_secs,
+                    "upstream failed, cooling down and failing over"
                 );
-                return fail(
-                    ProxyError::Timeout(format!(
-                        "单个请求总耗时超过 {TOTAL_REQUEST_TIMEOUT_SECS}s 上限（已尝试 {candidates_tried}/{total_candidates} 个渠道）"
-                    )),
-                    &last_ctx,
-                    log,
-                );
+                last_error = Some(e);
+                // 回到循环顶部：还有可用候选则立即切换，否则进入低频重试
             }
         }
     }
@@ -993,52 +956,6 @@ pub(crate) async fn route_and_call(
 pub(crate) fn attach_error(log: &mut RequestLog, e: &ProxyError, ctx: ErrorContext) {
     log.error = Some(e.to_string());
     log.error_detail = Some(e.to_detail(ctx));
-}
-
-/// 采样熔断冷却剩余秒数，用于错误详情中告知用户"还需多久可恢复"。
-fn cooldown_remaining_secs(
-    breaker: &std::sync::Arc<CircuitBreaker>,
-    cfg: &crate::proxy::config::CircuitBreakerConfig,
-) -> Option<u64> {
-    if !cfg.enabled {
-        return None;
-    }
-    breaker.cooldown_remaining_secs(cfg)
-}
-
-/// Panic 模式试探：在全部候选中找"最早熔断"的 OPEN 渠道并抢占窗口名额。
-///
-/// 返回 `Some(idx)` 表示抢占成功——调用方应把该候选放行一次真实请求，
-/// 其结果照常通过 `on_success` / `on_failure` / `trip_now` 上报熔断器，
-/// 驱动 OPEN → HALF_OPEN → CLOSED 的恢复流程。
-/// 返回 `None` 表示无熔断候选可用，或窗口限速拒绝了本次试探。
-fn claim_panic_probe(
-    state: &Arc<AppState>,
-    model: &str,
-    candidates: &[(ProviderConfig, Option<RouteConfig>)],
-    window_secs: u64,
-) -> Option<usize> {
-    // (opened_at, 候选索引, 熔断器)：最早熔断者胜出
-    let mut earliest: Option<(Instant, usize, Arc<CircuitBreaker>)> = None;
-    for (i, (p, r)) in candidates.iter().enumerate() {
-        let upstream_model = r.as_ref().map(|r| r.upstream_model.as_str()).unwrap_or("");
-        let key = lb::route_key(model, &p.id, upstream_model);
-        let Some(b) = state.breakers.get(&key) else {
-            continue;
-        };
-        // 只考虑 OPEN 状态：HALF_OPEN 候选本就可参与正常选择（is_eligible）
-        if b.status().state != crate::proxy::circuit::BreakerState::Open {
-            continue;
-        }
-        let Some(at) = b.opened_at() else {
-            continue;
-        };
-        if earliest.as_ref().map(|(t, _, _)| at < *t).unwrap_or(true) {
-            earliest = Some((at, i, b.clone()));
-        }
-    }
-    let (_, idx, breaker) = earliest?;
-    breaker.try_claim_panic_probe(window_secs).then_some(idx)
 }
 
 /// 路由参数改写：`upstream_model` 覆盖 `model` 字段，`route.overrides` 覆盖其余字段。

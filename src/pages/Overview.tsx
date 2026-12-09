@@ -26,14 +26,12 @@ import type { BreakerStateName, RequestLog } from "../lib/types";
 function breakerColor(state?: BreakerStateName): "cyan" | "amber" | "rose" | "gray" {
   if (!state) return "cyan";
   if (state === "open") return "rose";
-  if (state === "half_open") return "amber";
   return "cyan";
 }
 
 function linkClass(state?: BreakerStateName): string {
   if (!state) return "";
   if (state === "open") return "off";
-  if (state === "half_open") return "warn";
   return "";
 }
 
@@ -311,11 +309,7 @@ export function Overview({ data }: { data: AppData }) {
                   {l.providerName}
                 </span>
                 <span className="link-meta">
-                  {l.breaker === "open"
-                    ? "已熔断"
-                    : l.breaker === "half_open"
-                      ? "试探中"
-                      : "正常"}
+                  {l.breaker === "open" ? "冷却中" : "正常"}
                 </span>
               </div>
             ))}

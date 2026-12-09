@@ -24,7 +24,56 @@ pub fn load_config(path: &PathBuf) -> Result<AppConfig, String> {
         return Ok(cfg);
     }
     let text = fs::read_to_string(path).map_err(|e| format!("read config: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("parse config: {e}"))
+    let mut cfg: AppConfig = serde_json::from_str(&text).map_err(|e| format!("parse config: {e}"))?;
+    // 读取即清理历史遗留的重复路由（并回写磁盘），避免界面上出现
+    // 同一转发目标的多条"看起来一模一样"的路由
+    if normalize_routes(&mut cfg) > 0 {
+        save_config(path, &cfg)?;
+    }
+    Ok(cfg)
+}
+
+/// 规范化路由表，返回被合并（删除）的重复条数。
+///
+/// 去重口径与前端一致：`model + provider + upstream_model` 相同即同一条路由；
+/// 其中 **`upstream_model == model` 与空串等价**（两者都不改写请求里的模型名，
+/// 转发目标完全相同），统一规范为空串，避免同一目标出现两条重复路由。
+/// 重复时优先保留启用中的那条，其余丢弃。
+pub fn normalize_routes(cfg: &mut AppConfig) -> usize {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out: Vec<super::config::RouteConfig> = Vec::with_capacity(cfg.routes.len());
+    let mut removed = 0;
+    for route in cfg.routes.drain(..) {
+        let upstream = route.upstream_model.trim();
+        // 与 model 相同 → 空串（跟随请求模型），否则保留（去首尾空白）
+        let canonical_upstream = if upstream == route.model {
+            String::new()
+        } else {
+            upstream.to_string()
+        };
+        let key = format!("{}|{}|{}", route.model, route.provider, canonical_upstream);
+        match seen.get(&key) {
+            Some(&idx) => {
+                // 已存在等价路由：若现有的是停用态而新的是启用态，用新的替换
+                if out[idx].disabled && !route.disabled {
+                    out[idx] = super::config::RouteConfig {
+                        upstream_model: canonical_upstream,
+                        ..route
+                    };
+                }
+                removed += 1;
+            }
+            None => {
+                seen.insert(key, out.len());
+                out.push(super::config::RouteConfig {
+                    upstream_model: canonical_upstream,
+                    ..route
+                });
+            }
+        }
+    }
+    cfg.routes = out;
+    removed
 }
 
 /// 原子写配置（临时文件 + rename）
@@ -132,26 +181,17 @@ pub fn validate(cfg: &AppConfig) -> Result<(), String> {
         }
     }
 
-    // ── 重试与熔断参数边界 ──
-    if cfg.retry.max_retries > 10 {
-        return Err("最大重试次数不能超过 10".into());
+    // ── 故障转移参数边界 ──
+    if cfg.retry.cooldown_secs == 0 || cfg.retry.cooldown_secs > 3600 {
+        return Err("上游冷却时长（秒）必须在 1-3600 之间".into());
     }
-    let cb = &cfg.retry.circuit_breaker;
-    if cb.failure_threshold == 0 || cb.failure_threshold > 100 {
-        return Err("熔断失败阈值必须在 1-100 之间".into());
+    if cfg.retry.total_timeout_secs == 0 || cfg.retry.total_timeout_secs > 3600 {
+        return Err("单次请求总时限（秒）必须在 1-3600 之间".into());
     }
-    // 0 合法：表示熔断后立即转半开试探（快速恢复场景）
-    if cb.open_duration_secs > 7 * 86400 {
-        return Err("熔断时长（秒）不能超过 7 天（604800）".into());
-    }
-    if cb.probe_interval_secs == 0 || cb.probe_interval_secs > 3600 {
-        return Err("探活间隔（秒）必须在 1-3600 之间".into());
-    }
-    if cb.recovery_success_threshold == 0 || cb.recovery_success_threshold > 10 {
-        return Err("恢复所需连续成功次数必须在 1-10 之间".into());
-    }
-    if cb.panic_probe_window_secs > 3600 {
-        return Err("Panic 试探窗口（秒）不能超过 3600".into());
+    if cfg.retry.all_failed_retry_interval_secs == 0
+        || cfg.retry.all_failed_retry_interval_secs > 600
+    {
+        return Err("全部上游不可用时的重试间隔（秒）必须在 1-600 之间".into());
     }
     Ok(())
 }
@@ -175,4 +215,71 @@ pub struct StatusDto {
     /// 本机局域网 IPv4 地址（不含回环）；供前端展示局域网访问入口。
     #[serde(default)]
     pub lan_ips: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::config::{ProviderConfig, RouteConfig};
+
+    fn route(model: &str, provider: &str, upstream: &str, disabled: bool) -> RouteConfig {
+        RouteConfig {
+            model: model.into(),
+            provider: provider.into(),
+            upstream_model: upstream.into(),
+            disabled,
+            ..RouteConfig::default()
+        }
+    }
+
+    fn cfg_with(routes: Vec<RouteConfig>) -> AppConfig {
+        AppConfig {
+            providers: vec![ProviderConfig {
+                id: "p".into(),
+                models: vec!["m".into()],
+                ..ProviderConfig::demo()
+            }],
+            routes,
+            ..AppConfig::default()
+        }
+    }
+
+    #[test]
+    fn normalize_merges_upstream_equal_model_into_empty() {
+        // 空串（跟随请求模型）与 upstream == model 是同一转发目标 → 合并为一条
+        let mut cfg = cfg_with(vec![
+            route("m", "p", "", false),
+            route("m", "p", "m", false),
+            route("m", "p", "m-alias", false),
+        ]);
+        assert_eq!(normalize_routes(&mut cfg), 1);
+        assert_eq!(cfg.routes.len(), 2);
+        assert_eq!(cfg.routes[0].upstream_model, "");
+        assert_eq!(cfg.routes[1].upstream_model, "m-alias");
+    }
+
+    #[test]
+    fn normalize_prefers_enabled_duplicate() {
+        // 重复时优先保留启用中的那条
+        let mut cfg = cfg_with(vec![
+            route("m", "p", "", true),
+            route("m", "p", "m", false),
+        ]);
+        assert_eq!(normalize_routes(&mut cfg), 1);
+        assert_eq!(cfg.routes.len(), 1);
+        assert!(!cfg.routes[0].disabled);
+        assert_eq!(cfg.routes[0].upstream_model, "");
+    }
+
+    #[test]
+    fn normalize_keeps_distinct_routes() {
+        // 不同 provider / 不同 upstream 的路由不受影响
+        let mut cfg = cfg_with(vec![
+            route("m", "p", "", false),
+            route("m", "p2", "", false),
+            route("m", "p", "m-2024", false),
+        ]);
+        assert_eq!(normalize_routes(&mut cfg), 0);
+        assert_eq!(cfg.routes.len(), 3);
+    }
 }

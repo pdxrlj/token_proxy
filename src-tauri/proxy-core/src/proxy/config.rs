@@ -2,31 +2,7 @@ use serde::{Deserialize, Serialize};
 
 // ─────────────────────────── 负载均衡配置 ───────────────────────────
 
-/// 负载均衡策略。
-///
-/// 决定当同一模型存在多个上游候选时如何选择。
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum LbStrategy {
-    /// 轮询（默认）：按顺序循环分配
-    RoundRobin,
-    /// 按响应速度选择：EWMA 延迟最低优先
-    FastestResponse,
-    /// 加权随机：按 `route.weight` 比例分配
-    Weighted,
-    /// 均匀随机
-    Random,
-    /// 最少在途连接数：选当前并发请求最少的候选
-    LeastConnections,
-}
-
-impl Default for LbStrategy {
-    fn default() -> Self {
-        Self::RoundRobin
-    }
-}
-
-/// 会话标识来源（用于粘性路由，确保重试命中同一上游）。
+/// 会话标识来源（用于粘性路由，确保同一会话命中同一上游）。
 ///
 /// 采用内部标签序列化：`{"type": "header", "value": "x-session-id"}`
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,19 +48,21 @@ impl Default for StickyConfig {
 }
 
 /// 负载均衡配置。
+///
+/// 多候选之间固定使用加权轮询（route.weight）分配，不再提供策略选择；
+/// 会话粘性为可选项：开启后同一会话优先复用上次成功的上游。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoadBalanceConfig {
+    /// 是否启用轮询分配；关闭时优先使用排序最靠前的可用候选
     pub enabled: bool,
-    pub strategy: LbStrategy,
     pub sticky: StickyConfig,
 }
 
 impl Default for LoadBalanceConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            strategy: LbStrategy::RoundRobin,
+            enabled: true,
             sticky: StickyConfig::default(),
         }
     }
@@ -237,69 +215,36 @@ impl Default for ServerConfig {
     }
 }
 
-// ─────────────────────────── 重试与熔断配置 ───────────────────────────
+// ─────────────────────────── 故障转移与重试配置 ───────────────────────────
 
+/// 简化的故障转移配置：只有三个参数。
+///
+/// 语义（完整流程见 `api::route_and_call`）：
+/// 1. 上游返回限流类错误 / 无响应 / 拒绝连接 / 5xx → 立即冷却该上游；
+/// 2. 同一请求内立即切换到其它可用上游重试；
+/// 3. 全部上游不可用 → 按「累计请求最少 + 平均响应最快」挑一个，
+///    每隔 `all_failed_retry_interval_secs` 低频重试；
+/// 4. 以上所有等待与重试都受 `total_timeout_secs` 总时限约束。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RetryConfig {
-    /// 同渠道退避重试的最大次数（不含首次）；0 表示失败立即 failover
-    pub max_retries: u32,
-    /// 可重试的 HTTP 状态码（同渠道退避重试）。
+    /// 上游冷却时长（秒）：失败后暂停向该上游发请求的时长。
     ///
-    /// 注意：**503 不在此列**——503 由熔断器接管（单次立即跳闸 + 换渠道），
-    /// 无论本列表是否包含 503 都不影响该行为；列表只管其余状态码。
-    pub retry_statuses: Vec<u16>,
-    pub circuit_breaker: CircuitBreakerConfig,
+    /// 冷却中的上游不会被正常选择；全部上游冷却时按低频模式等待冷却结束再试。
+    pub cooldown_secs: u64,
+    /// 单次请求的总时限（秒）：从开始转发到最终放弃的硬上限，
+    /// 保证故障转移不会无限等待（超过后返回最后一次上游错误）。
+    pub total_timeout_secs: u64,
+    /// 全部上游不可用时的低频重试间隔（秒），避免频繁轮询进一步触发限流。
+    pub all_failed_retry_interval_secs: u64,
 }
 
 impl Default for RetryConfig {
     fn default() -> Self {
         Self {
-            max_retries: 3,
-            retry_statuses: vec![408, 429, 500, 502, 529],
-            circuit_breaker: CircuitBreakerConfig::default(),
-        }
-    }
-}
-
-/// 熔断器配置。
-///
-/// 熔断器像一个电路保险丝：
-/// - 上游返回 **503** → **单次立即跳闸**（与 `retry_statuses` 无关，由熔断器接管）；
-/// - 其它错误连续失败达 `failure_threshold` 次 → 跳闸；
-/// - 跳闸后持续 `open_duration_secs`（默认 1 小时），期间新请求绕开该上游；
-/// - 期满后进入 HalfOpen 半开状态：主动探活任务与真实请求逐个试探，
-///   连续成功 `recovery_success_threshold` 次才完全恢复（Closed），并叠加慢启动；
-/// - 全部候选渠道均熔断时进入 Panic 模式：最早熔断的渠道按
-///   `panic_probe_window_secs` 窗口限速放行试探请求，避免把唯一渠道硬拒整个熔断时长。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CircuitBreakerConfig {
-    pub enabled: bool,
-    /// 非 503 错误的连续失败跳闸阈值
-    pub failure_threshold: u32,
-    /// 熔断持续时间（秒），默认 3600（1 小时）。
-    ///
-    /// 旧配置字段名 `cooldown_secs` 通过 serde alias 无损读入。
-    #[serde(alias = "cooldown_secs")]
-    pub open_duration_secs: u64,
-    /// 主动探活任务的轮询间隔（秒）
-    pub probe_interval_secs: u64,
-    /// 半开状态恢复（转 Closed）所需的连续成功次数
-    pub recovery_success_threshold: u32,
-    /// Panic 试探窗口（秒）：同一熔断器在该窗口内最多放行 1 个 panic 请求
-    pub panic_probe_window_secs: u64,
-}
-
-impl Default for CircuitBreakerConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            failure_threshold: 5,
-            open_duration_secs: 3600,
-            probe_interval_secs: 30,
-            recovery_success_threshold: 2,
-            panic_probe_window_secs: 60,
+            cooldown_secs: 30,
+            total_timeout_secs: 120,
+            all_failed_retry_interval_secs: 5,
         }
     }
 }
@@ -383,7 +328,7 @@ pub struct RouteConfig {
     /// 参数改写（可选）：temperature / max_tokens 等，合并进请求体
     #[serde(default)]
     pub overrides: serde_json::Map<String, serde_json::Value>,
-    /// 负载均衡权重（strategy = Weighted 时生效，默认 1）
+    /// 负载均衡权重（加权轮询使用，默认 1）
     #[serde(default = "default_weight")]
     pub weight: u32,
     /// 是否禁用此路由参与负载均衡（设为 true 则仅作为 fallback）
@@ -683,8 +628,8 @@ mod tests {
     #[test]
     fn legacy_config_still_loads() {
         // 改名前导出的配置文件：字段叫 api_keys；retry 含已删除字段
-        // （base_delay_ms/max_delay_ms/retry_on_network_error）；熔断时长字段叫 cooldown_secs。
-        // 这些都必须仍能读回，否则老用户升级一次就会丢配置。
+        // （max_retries/retry_statuses/circuit_breaker 等）。
+        // 这些字段必须被安全忽略，其余配置正常读回。
         let legacy = r#"{
             "server": { "host": "127.0.0.1", "port": 8787, "local_api_key": "" },
             "retry": {
@@ -706,14 +651,13 @@ mod tests {
         assert_eq!(cfg.users.len(), 1, "旧字段 api_keys 应被读入 users");
         assert_eq!(cfg.users[0].id, "alice");
         assert_eq!(cfg.users[0].max_requests, Some(100));
-        // cooldown_secs 通过 alias 读入 open_duration_secs；用户旧值原样保留
-        assert_eq!(cfg.retry.circuit_breaker.open_duration_secs, 30);
-        // 新增字段缺失时取默认值
-        assert_eq!(cfg.retry.circuit_breaker.probe_interval_secs, 30);
-        assert_eq!(cfg.retry.circuit_breaker.recovery_success_threshold, 2);
-        assert_eq!(cfg.retry.circuit_breaker.panic_probe_window_secs, 60);
-        // 旧列表里的 503 无害保留（由熔断器接管，不参与同渠道重试判定）
-        assert!(cfg.retry.retry_statuses.contains(&503));
+        // 已删除的重试/熔断字段被忽略，新配置取默认值
+        assert_eq!(cfg.retry.cooldown_secs, 30);
+        assert_eq!(cfg.retry.total_timeout_secs, 120);
+        assert_eq!(cfg.retry.all_failed_retry_interval_secs, 5);
+        // 旧的 sticky 配置原样保留
+        assert!(cfg.load_balance.sticky.enabled);
+        assert_eq!(cfg.load_balance.sticky.ttl_secs, 1800);
     }
 
     #[test]

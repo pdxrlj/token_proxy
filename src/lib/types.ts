@@ -24,25 +24,15 @@ export interface UserConfig {
   max_requests?: number | null;
 }
 
-// ─────────────────────────── 重试与熔断配置 ───────────────────────────
-
-export interface CircuitBreakerConfig {
-  enabled: boolean;
-  failure_threshold: number;
-  /** 熔断持续时间（秒）；旧字段 cooldown_secs 通过 serde alias 兼容读入 */
-  open_duration_secs: number;
-  /** 主动探活任务的轮询间隔（秒） */
-  probe_interval_secs: number;
-  /** 半开状态恢复（转 Closed）所需的连续成功次数 */
-  recovery_success_threshold: number;
-  /** Panic 试探窗口（秒）：全部候选熔断时按此窗口限速放行试探请求 */
-  panic_probe_window_secs: number;
-}
+// ─────────────────────────── 故障转移配置 ───────────────────────────
 
 export interface RetryConfig {
-  max_retries: number;
-  retry_statuses: number[];
-  circuit_breaker: CircuitBreakerConfig;
+  /** 上游冷却时长（秒）：限流 / 无响应 / 拒绝连接 / 5xx 后暂停使用该上游的时长 */
+  cooldown_secs: number;
+  /** 单次请求总时限（秒）：超过后返回最后一次错误，避免无限等待 */
+  total_timeout_secs: number;
+  /** 全部上游不可用时的低频重试间隔（秒） */
+  all_failed_retry_interval_secs: number;
 }
 
 // ─────────────────────────── Provider 配置 ───────────────────────────
@@ -99,21 +89,13 @@ export interface RouteConfig {
   /** 转发到上游时使用的模型名；为空则不改写，沿用客户端请求的 model */
   upstream_model?: string;
   overrides: Record<string, unknown>;
-  /** 负载均衡权重（strategy = weighted 时生效，默认 1） */
+  /** 负载均衡权重（加权轮询使用，默认 1） */
   weight?: number;
   /** 是否禁用此路由参与负载均衡（设为 true 则不参与） */
   disabled?: boolean;
 }
 
 // ─────────────────────────── 负载均衡配置 ───────────────────────────
-
-/** 负载均衡策略 */
-export type LbStrategy =
-  | "round_robin"
-  | "fastest_response"
-  | "weighted"
-  | "random"
-  | "least_connections";
 
 /** 会话标识来源（用于粘性路由，确保重试命中同一上游） */
 export type SessionKeySource =
@@ -133,10 +115,9 @@ export interface StickyConfig {
   ttl_secs: number;
 }
 
-/** 负载均衡配置 */
+/** 负载均衡配置（固定加权轮询，不再提供策略选择） */
 export interface LoadBalanceConfig {
   enabled: boolean;
-  strategy: LbStrategy;
   sticky: StickyConfig;
 }
 
@@ -216,7 +197,7 @@ export interface ErrorDetail {
   retries?: number | null;
   /** 连续失败次数 */
   consecutive_failures?: number | null;
-  /** 熔断冷却剩余秒数；0 表示可立即重试 */
+  /** 冷却剩余秒数；0 表示可立即重试 */
   cooldown_remaining_secs?: number | null;
 }
 
@@ -274,12 +255,12 @@ export interface StatusDto {
   lan_ips?: string[];
 }
 
-export type BreakerStateName = "closed" | "open" | "half_open";
+export type BreakerStateName = "closed" | "open";
 
 export interface BreakerStatus {
   state: BreakerStateName;
   consecutive_failures: number;
-  /** 熔断冷却剩余秒数（仅 open 状态有值，其余为 null） */
+  /** 冷却剩余秒数（仅 open 状态有值，其余为 null） */
   cooldown_remaining_secs?: number | null;
 }
 
@@ -293,23 +274,15 @@ export const DEFAULT_CONFIG: AppConfig = {
     require_api_key: false,
   },
   retry: {
-    max_retries: 3,
-    retry_statuses: [408, 429, 500, 502, 503, 529],
-    circuit_breaker: {
-      enabled: true,
-      failure_threshold: 5,
-      open_duration_secs: 3600,
-      probe_interval_secs: 30,
-      recovery_success_threshold: 2,
-      panic_probe_window_secs: 60,
-    },
+    cooldown_secs: 30,
+    total_timeout_secs: 120,
+    all_failed_retry_interval_secs: 5,
   },
   providers: [],
   routes: [],
   users: [],
   load_balance: {
-    enabled: false,
-    strategy: "round_robin",
+    enabled: true,
     sticky: {
       enabled: true,
       session_key_source: { type: "first_user_message" },

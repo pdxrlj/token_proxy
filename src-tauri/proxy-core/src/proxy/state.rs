@@ -1,4 +1,3 @@
-use crate::proxy::circuit::CircuitBreaker;
 use crate::proxy::config::AppConfig;
 use crate::proxy::db::Database;
 use crate::proxy::retry::ErrorDetail;
@@ -350,8 +349,11 @@ pub struct AppState {
     /// 代理服务生命周期管理器（监听地址变更时重启监听）
     pub server: Arc<ServerSupervisor>,
     pub metrics: Arc<Metrics>,
-    /// 每个 Provider 一个熔断器；Arc 共享实例，避免 clone 深拷贝导致状态不同步
-    pub breakers: Arc<DashMap<String, Arc<CircuitBreaker>>>,
+    /// 上游冷却表：key = `{model}|{provider_id}|{upstream_model}` → 冷却截止时刻。
+    ///
+    /// 上游出现限流 / 无响应 / 拒绝连接 / 5xx 后写入 `now + cooldown_secs`，
+    /// 冷却中的候选不会被正常选择；到期自动恢复参与。
+    pub cooldowns: DashMap<String, Instant>,
     pub http: reqwest::Client,
     pub started_at: std::time::Instant,
     /// 事件推送器，桌面运行时注入；纯测试时为空
@@ -361,6 +363,11 @@ pub struct AppState {
     // ── 负载均衡运行时统计 ──
     /// 路由延迟统计：key = `{model}|{provider_id}|{upstream_model}`
     pub route_latency: DashMap<String, RouteLatencyStats>,
+    /// 路由累计请求次数：key 同上。
+    ///
+    /// 用于"全部上游不可用"时挑选**累计请求最少**的节点做低频重试，
+    /// 与 `route_latency`（平均响应速度）组合成降级选择依据。
+    pub route_usage: DashMap<String, AtomicU64>,
     /// SWRR 当前权重：key = `{model}|{provider_id}|{upstream_model}` → current_weight。
     ///
     /// 平滑加权轮询的运行状态（Nginx 算法）：每轮 `cw[i] += w[i]`，选出最大者后
@@ -399,12 +406,13 @@ impl AppState {
             config_path,
             server: Arc::new(ServerSupervisor::new()),
             metrics: Arc::new(Metrics::default()),
-            breakers: Arc::new(DashMap::new()),
+            cooldowns: DashMap::new(),
             http,
             started_at: std::time::Instant::now(),
             sink: Mutex::new(None),
             db: Mutex::new(None),
             route_latency: DashMap::new(),
+            route_usage: DashMap::new(),
             swrr_weights: parking_lot::Mutex::new(std::collections::HashMap::new()),
             sticky_sessions: DashMap::new(),
             in_flight: DashMap::new(),

@@ -87,6 +87,7 @@ pub async fn call_upstream(
     path: &str,
     body: serde_json::Value,
     client_headers: &HeaderMap,
+    timeout_cap: std::time::Duration,
 ) -> Result<UpstreamOutcome, ProxyError> {
     let url = provider.endpoint(path);
     let mut req = state.http.post(&url).json(&body);
@@ -95,7 +96,13 @@ pub async fn call_upstream(
     for (name, value) in build_upstream_headers(client_headers, provider) {
         req = req.header(name, value);
     }
-    let timeout = std::time::Duration::from_secs(provider.timeout_secs.max(30));
+    // 单次调用超时：不超过渠道配置，也不超过请求剩余总时限
+    let configured = std::time::Duration::from_secs(provider.timeout_secs.max(30));
+    let timeout = if timeout_cap.is_zero() {
+        configured
+    } else {
+        configured.min(timeout_cap)
+    };
     let resp = req.timeout(timeout).send().await.map_err(|e| {
         if e.is_timeout() {
             ProxyError::Timeout(e.to_string())
@@ -240,14 +247,10 @@ pub fn forward_sse(
                 }
                 Some(Err(e)) => {
                     warn!(provider = %provider_name, model = %model, error = %e, "upstream stream interrupted");
-                    // 断流计入熔断失败：持续断流的上游同样应被隔离。
-                    // key 与 route_and_call 的 inflight_key 一致（由调用方从
-                    // InFlightGuard 透传），避免按 log 字段重新拼接产生偏差
+                    // 断流视为上游故障：冷却该路由，后续请求切换到其它上游
                     if let Some(rk) = route_key.as_deref() {
-                        if let Some(b) = state.breakers.get(rk) {
-                            let cb_cfg = state.config.read().retry.circuit_breaker.clone();
-                            b.on_failure(&cb_cfg);
-                        }
+                        let cooldown = state.config.read().retry.cooldown_secs;
+                        crate::proxy::lb::mark_cooldown(&state, rk, cooldown);
                     }
                     let _ = tx
                         .send(

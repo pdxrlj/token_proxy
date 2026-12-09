@@ -2,27 +2,23 @@
 //!
 //! # 模块结构
 //! - [`config`]  — 配置类型与路由解析
-//! - [`api`]      — HTTP 处理器与请求路由
-//! - [`lb`]       — 负载均衡选择器（SWRR / 慢启动 / 粘性会话）
+//! - [`api`]      — HTTP 处理器与请求路由（冷却 → 切换 → 全部故障低频重试）
+//! - [`lb`]       — 负载均衡选择器（加权轮询 / 粘性会话 / 冷却过滤）
 //! - [`upstream`] — 上游调用与 SSE 流转发
 //! - [`models`]   — 上游可用模型列表拉取（含模态分类）
-//! - [`retry`]    — 重试退避与错误类型
-//! - [`circuit`]  — 熔断器（503 立即跳闸 / 半开恢复 / Panic 模式）
-//! - [`probe`]    — 主动探活任务（熔断到期后自动试探上游）
-//! - [`state`]    — 全局共享状态与指标
+//! - [`retry`]    — 错误类型与错误详情
+//! - [`state`]    — 全局共享状态与指标（含上游冷却表与运行统计）
 //! - [`store`]    — 配置持久化与校验
 //! - [`db`]       — SQLite 请求日志存储
 //! - [`compat`]   — 客户端协议兼容层（Claude Code / Codex → chat completions）
 
 pub mod api;
-pub mod circuit;
 pub mod compat;
 pub mod config;
 pub mod db;
 pub mod headers;
 pub mod lb;
 pub mod models;
-pub mod probe;
 pub mod retry;
 pub mod state;
 pub mod store;
@@ -50,9 +46,8 @@ pub async fn serve(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error
         let cfg = state.config.read();
         (cfg.server.host.clone(), cfg.server.port)
     };
-    // 启动 sticky 会话清理与熔断探活后台任务（TTL / 探活间隔动态读取，随配置热重载生效）
+    // 启动 sticky 会话与冷却表清理后台任务（TTL 动态读取，随配置热重载生效）
     let cleanup = lb::spawn_sticky_cleanup(state.clone());
-    let probe = probe::spawn_probe_task(state.clone());
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).await?;
     info!("proxy listening on http://{addr}");
@@ -60,7 +55,6 @@ pub async fn serve(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error
     let result = axum::serve(listener, app).await;
     // 服务退出时终止后台任务，避免同一进程内重启服务后残留多个任务
     cleanup.abort();
-    probe.abort();
     result?;
     Ok(())
 }
@@ -77,9 +71,8 @@ pub async fn serve_cancellable(
         let cfg = state.config.read();
         (cfg.server.host.clone(), cfg.server.port)
     };
-    // 启动 sticky 会话清理与熔断探活后台任务（TTL / 探活间隔每轮从配置动态读取）
+    // 启动 sticky 会话与冷却表清理后台任务（TTL 每轮从配置动态读取）
     let cleanup = lb::spawn_sticky_cleanup(state.clone());
-    let probe = probe::spawn_probe_task(state.clone());
 
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr).await?;
@@ -101,7 +94,6 @@ pub async fn serve_cancellable(
         }
         // 服务退出后终止后台任务，避免反复重启导致任务累积
         cleanup.abort();
-        probe.abort();
     });
 
     Ok(RunningServer {

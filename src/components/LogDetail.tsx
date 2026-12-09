@@ -14,7 +14,7 @@ function fmtDateTime(ts: number): string {
 /** 各错误大类的中文标题 */
 const KIND_TITLE: Record<ErrorKind, string> = {
   upstream: "上游返回错误",
-  circuit_open: "渠道已熔断",
+  circuit_open: "渠道冷却中",
   network: "网络连接失败",
   timeout: "请求超时",
   route_not_found: "找不到可用路由",
@@ -68,7 +68,7 @@ function ErrorPanel({ detail, raw }: { detail: ErrorDetail; raw: string }) {
   if (detail.consecutive_failures)
     ctxRows.push(["连续失败", `${detail.consecutive_failures} 次`]);
   if (detail.cooldown_remaining_secs != null)
-    ctxRows.push(["熔断恢复", fmtCooldown(detail.cooldown_remaining_secs)]);
+    ctxRows.push(["冷却剩余", fmtCooldown(detail.cooldown_remaining_secs)]);
 
   return (
     <div

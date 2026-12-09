@@ -8,7 +8,7 @@ use token_proxy_core::proxy::config::AppConfig;
 use token_proxy_core::proxy::db::{default_db_path, init_db, Database, DatasetRecord};
 use token_proxy_core::proxy::state::{AppState, EventSink, RequestLog};
 use token_proxy_core::proxy::store::save_config as persist_config;
-use token_proxy_core::proxy::store::{config_path, load_config, validate, StatusDto};
+use token_proxy_core::proxy::store::{config_path, load_config, normalize_routes, validate, StatusDto};
 
 /// 事件推送：core → 前端
 struct TauriSink {
@@ -52,8 +52,11 @@ fn get_config(state: tauri::State<Arc<AppState>>) -> Result<AppConfig, String> {
 #[tauri::command]
 async fn save_config(
     state: tauri::State<'_, Arc<AppState>>,
-    cfg: AppConfig,
+    mut cfg: AppConfig,
 ) -> Result<(), String> {
+    // 保存前规范化路由：去掉同一转发目标的重复路由（upstream_model == model
+    // 与空串等价），避免界面/负载均衡候选中出现重复项
+    normalize_routes(&mut cfg);
     validate(&cfg)?;
     let path = state.config_path.clone();
     persist_config(&path, &cfg)?;
@@ -165,12 +168,13 @@ async fn import_config(
     state: tauri::State<'_, Arc<AppState>>,
     json: String,
 ) -> Result<AppConfig, String> {
-    let cfg: AppConfig =
+    let mut cfg: AppConfig =
         serde_json::from_str(&json).map_err(|e| format!("配置文件格式不正确：{e}"))?;
     // 基本结构校验：确保是本项目导出的配置而非任意 JSON
     if cfg.server.host.trim().is_empty() {
         return Err("配置内容不完整：缺少 server.host 字段".into());
     }
+    normalize_routes(&mut cfg);
     validate(&cfg)?;
 
     let path = state.config_path.clone();
@@ -414,12 +418,16 @@ fn get_metrics(
 
 #[tauri::command]
 fn reset_breaker(state: tauri::State<Arc<AppState>>, provider_id: String) -> Result<(), String> {
-    // 熔断器按 route 维度隔离，key = `{model}|{provider_id}|{upstream_model}`；
-    // 重置某渠道 = 重置其名下全部路由熔断器（立即恢复全量流量，不触发慢启动）
-    for entry in state.breakers.iter() {
-        if is_route_of_provider(entry.key(), &provider_id) {
-            entry.value().reset();
-        }
+    // 冷却按 route 维度记录，key = `{model}|{provider_id}|{upstream_model}`；
+    // 重置某渠道 = 清除其名下全部路由的冷却，立即恢复参与选择
+    let keys: Vec<String> = state
+        .cooldowns
+        .iter()
+        .filter(|e| is_route_of_provider(e.key(), &provider_id))
+        .map(|e| e.key().clone())
+        .collect();
+    for k in keys {
+        state.cooldowns.remove(&k);
     }
     Ok(())
 }
@@ -436,53 +444,34 @@ fn is_route_of_provider(route_key: &str, provider_id: &str) -> bool {
 
 #[tauri::command]
 fn get_breaker_status(state: tauri::State<Arc<AppState>>) -> Result<serde_json::Value, String> {
-    // route 级熔断器按 provider 聚合展示：状态取最差（Open > HalfOpen > Closed），
-    // 连续失败取最大值。key 仍为 provider_id，与旧版前端接口兼容。
+    // 按 provider 聚合展示冷却状态：任一 route 冷却中 → 该渠道标记为冷却中，
+    // 冷却秒数取所有 route 中的最小值（最早恢复的那个）。
     use std::collections::HashMap;
-    use token_proxy_core::proxy::circuit::BreakerState;
 
-    let cb_cfg = state.config.read().retry.circuit_breaker.clone();
-    let mut per_provider: HashMap<String, (u8, u32)> = HashMap::new();
-    for entry in state.breakers.iter() {
+    let mut per_provider: HashMap<String, u64> = HashMap::new();
+    let now = std::time::Instant::now();
+    for entry in state.cooldowns.iter() {
         let Some(pid) = route_key_provider(entry.key()) else {
             continue;
         };
-        let s = entry.value().status();
-        let rank = match s.state {
-            BreakerState::Closed => 0u8,
-            BreakerState::HalfOpen => 1,
-            BreakerState::Open => 2,
-        };
-        let e = per_provider.entry(pid.to_string()).or_insert((0, 0));
-        if rank > e.0 {
-            e.0 = rank;
+        let left = entry.value().saturating_duration_since(now);
+        let remaining = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+        if remaining == 0 {
+            continue;
         }
-        e.1 = e.1.max(s.consecutive_failures);
+        per_provider
+            .entry(pid.to_string())
+            .and_modify(|cur| *cur = (*cur).min(remaining))
+            .or_insert(remaining);
     }
 
     let mut map = serde_json::Map::new();
-    for (pid, (rank, failures)) in per_provider {
-        // 熔断中（open）给出最长剩余冷却秒数，供前端告警栏倒计时
-        let cooldown = if rank == 2 {
-            state
-                .breakers
-                .iter()
-                .filter(|e| route_key_provider(e.key()) == Some(pid.as_str()))
-                .filter_map(|e| e.value().cooldown_remaining_secs(&cb_cfg))
-                .filter(|s| *s > 0)
-                .min()
-        } else {
-            None
-        };
+    for (pid, cooldown) in per_provider {
         map.insert(
             pid,
             serde_json::json!({
-                "state": match rank {
-                    2 => "open",
-                    1 => "half_open",
-                    _ => "closed",
-                },
-                "consecutive_failures": failures,
+                "state": "open",
+                "consecutive_failures": 0,
                 "cooldown_remaining_secs": cooldown,
             }),
         );
